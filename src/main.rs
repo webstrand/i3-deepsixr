@@ -45,6 +45,8 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
 				"nop workspace-move-left" => workspace_move(&mut i3c, Direction::Left)
 					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
+				"nop window-pop-right" => window_pop_right(&mut i3c)
+					.unwrap_or_else(|e| eprintln!("Failed to pop window: {}", e)),
 				_ => (),
 			},
 			_ => (),
@@ -297,6 +299,61 @@ fn workspace_move(i3: &mut I3Stream, direction: Direction) -> io::Result<()> {
 		quote(&format!("{neighbor_num}{label}")),
 	))?;
 	Ok(())
+}
+
+/// Move the focused window to a new workspace just right of the focused one on
+/// the same output, and follow it there. The new workspace gets the smallest
+/// unused number between the focused workspace and its right neighbor. If
+/// there is no free number in that gap (or the focused workspace has no
+/// number), it gets the next number after all existing ones instead, which
+/// puts it after the other numbered workspaces on this output.
+fn window_pop_right(i3: &mut I3Stream) -> io::Result<()> {
+	let tree = i3.get_tree()?;
+	match find_focused(&tree) {
+		Some(node) if matches!(node.node_type, reply::NodeType::Con | reply::NodeType::FloatingCon) => {}
+		// Nothing to pop: an empty workspace (or something odd) has focus.
+		_ => return Ok(()),
+	}
+
+	let workspaces = i3.get_workspaces()?;
+	let Some(focused) = workspaces.iter().find(|w| w.focused) else {
+		return Ok(());
+	};
+	let used = workspaces
+		.iter()
+		.filter(|w| w.num >= 0)
+		.map(|w| w.num)
+		.collect::<Vec<_>>();
+	let max = used.iter().copied().max().unwrap_or(0);
+
+	let in_gap = (focused.num >= 0)
+		.then(|| {
+			let upper = workspaces
+				.iter()
+				.filter(|w| w.output == focused.output && w.num > focused.num)
+				.map(|w| w.num)
+				.min()
+				.unwrap_or(i32::MAX);
+			(focused.num + 1..upper).find(|n| !used.contains(n))
+		})
+		.flatten();
+	let target = in_gap.unwrap_or(max + 1);
+
+	// A new workspace is created on the focused output.
+	i3.run_command(format!(
+		"move container to workspace number {target}; workspace number {target}"
+	))?;
+	Ok(())
+}
+
+fn find_focused(node: &reply::Node) -> Option<&reply::Node> {
+	if node.focused {
+		return Some(node);
+	}
+	node.nodes
+		.iter()
+		.chain(node.floating_nodes.iter())
+		.find_map(find_focused)
 }
 
 /// Split a workspace name into its leading number and the rest, the way i3
