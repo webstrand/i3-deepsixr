@@ -12,6 +12,23 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod overview;
+
+/// Open the layout overview on its own thread, unless it's already open.
+fn open_overview() {
+	static OPEN: AtomicBool = AtomicBool::new(false);
+	if OPEN.swap(true, Ordering::SeqCst) {
+		return;
+	}
+	std::thread::spawn(|| {
+		if let Err(e) = overview::run() {
+			eprintln!("Layout overview failed: {}", e);
+		}
+		OPEN.store(false, Ordering::SeqCst);
+	});
+}
 
 struct Handle {
 	con_id: usize,
@@ -47,6 +64,7 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
 				"nop window-pop-right" => window_pop_right(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to pop window: {}", e)),
+				"nop layout-overview" => open_overview(),
 				_ => (),
 			},
 			_ => (),
