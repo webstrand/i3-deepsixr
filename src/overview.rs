@@ -269,7 +269,8 @@ fn layout_inner(
 		label,
 		color,
 		focused: node.focused,
-		window: if is_window { node.window.map(|w| (w as u32, inner)) } else { None },
+		// The snapshot includes i3's own title bar, so it fills the whole box.
+		window: if is_window { node.window.map(|w| (w as u32, drawn)) } else { None },
 	});
 
 	if is_window || inner.w < 24 || inner.h < 24 {
@@ -359,8 +360,12 @@ fn draw_box(
 	b: &DrawBox,
 ) -> Result<()> {
 	if let Some((client, area)) = b.window {
-		// A failed snapshot (e.g. a hidden tab) just leaves the box empty.
-		let _ = draw_snapshot(conn, formats, picture, client, area);
+		// A window is just its snapshot: the image already has i3's title bar,
+		// so an outline and label would duplicate it. Only windows without an
+		// image (hidden tabs) fall through to a labelled box.
+		if let Ok(true) = draw_snapshot(conn, formats, picture, client, area) {
+			return Ok(());
+		}
 	}
 
 	let color = if b.focused { FOCUSED } else { b.color };
@@ -389,22 +394,23 @@ fn draw_box(
 }
 
 /// Copy the current image of `client`'s frame, scaled, into `area`.
+/// Returns whether there was an image to draw.
 fn draw_snapshot(
 	conn: &RustConnection,
 	formats: &render::QueryPictFormatsReply,
 	dest: render::Picture,
 	client: Window,
 	area: Rect,
-) -> Result<()> {
+) -> Result<bool> {
 	if area.w <= 0 || area.h <= 0 {
-		return Ok(());
+		return Ok(false);
 	}
 	// i3 reparents clients into a frame window; the compositor redirects
 	// the frame, so that's where the image lives.
 	let frame = conn.query_tree(client)?.reply()?.parent;
 	let attrs = conn.get_window_attributes(frame)?.reply()?;
 	if attrs.map_state != MapState::VIEWABLE {
-		return Ok(());
+		return Ok(false);
 	}
 	let geometry = conn.get_geometry(frame)?.reply()?;
 	let format = format_for_visual(formats, attrs.visual).ok_or("no format for frame visual")?;
@@ -453,7 +459,7 @@ fn draw_snapshot(
 	)?;
 	conn.render_free_picture(source)?;
 	conn.free_pixmap(pixmap)?;
-	Ok(())
+	Ok(true)
 }
 
 fn fill(conn: &RustConnection, picture: render::Picture, rgb: u32, r: Rect) -> Result<()> {
