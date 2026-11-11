@@ -122,7 +122,8 @@ pub fn run() -> Result<()> {
 	let mut overlays = Vec::new();
 	for (output_rect, workspace) in &screens {
 		let mut boxes = Vec::new();
-		let area = Rect { x: 0, y: 0, w: output_rect.w, h: output_rect.h }.inset(12, 12, 12, 12);
+		// The workspace box fills the whole output, up to the screen edges.
+		let area = Rect { x: 0, y: 0, w: output_rect.w, h: output_rect.h };
 		layout(workspace, area, 0, &mut boxes);
 
 		let window = conn.generate_id()?;
