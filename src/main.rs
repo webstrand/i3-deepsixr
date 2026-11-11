@@ -1,6 +1,5 @@
 #![feature(error_generic_member_access)]
 use i3_ipc::{event, reply, I3Stream};
-use itertools::Itertools;
 use nix::sys::memfd::memfd_create;
 use nix::sys::memfd::MemFdCreateFlag;
 use std::backtrace::Backtrace;
@@ -42,9 +41,6 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to switch workspace: {}", e)),
 				"nop workspace-switcher-left" => workspace_switch(&mut i3c, Direction::Left)
 					.unwrap_or_else(|e| eprintln!("Failed to switch workspace: {}", e)),
-				"nop workspace-switcher-swap" => workspace_swap(&mut i3c)
-					.unwrap_or_else(|e| eprintln!("Failed to swap workspace: {}", e)),
-				"nop workspace-switcher-swap-focus" => unimplemented!(),
 				_ => (),
 			},
 			_ => (),
@@ -248,18 +244,6 @@ fn workspace_switch(i3: &mut I3Stream, direction: Direction) -> Result<(), Works
 			Ok(())
 		}
 	}
-}
-
-fn workspace_swap(i3: &mut I3Stream) -> io::Result<()> {
-	let workspaces = i3.get_workspaces()?;
-	let result = workspaces
-		.iter()
-		.filter(|w| w.visible)
-		.sorted_by_key(|w| w.focused)
-		.rev()
-		.collect_vec();
-	println!("got {:#?}", result);
-	Ok(())
 }
 
 enum AdjacentWorkspace<'a> {
