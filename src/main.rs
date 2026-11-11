@@ -41,6 +41,10 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to switch workspace: {}", e)),
 				"nop workspace-switcher-left" => workspace_switch(&mut i3c, Direction::Left)
 					.unwrap_or_else(|e| eprintln!("Failed to switch workspace: {}", e)),
+				"nop workspace-move-right" => workspace_move(&mut i3c, Direction::Right)
+					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
+				"nop workspace-move-left" => workspace_move(&mut i3c, Direction::Left)
+					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
 				_ => (),
 			},
 			_ => (),
@@ -244,6 +248,68 @@ fn workspace_switch(i3: &mut I3Stream, direction: Direction) -> Result<(), Works
 			Ok(())
 		}
 	}
+}
+
+/// Move the focused workspace one step left or right among the workspaces on
+/// its output by swapping its number with the neighbor's. Any label after the
+/// number is kept, e.g. "4:spotify" next to "2" becomes "2:spotify" and "4".
+/// Does nothing if either workspace has no number or there is no neighbor.
+fn workspace_move(i3: &mut I3Stream, direction: Direction) -> io::Result<()> {
+	let workspaces = i3.get_workspaces()?;
+	let Some(focused) = workspaces.iter().find(|w| w.focused) else {
+		return Ok(());
+	};
+	let on_output = workspaces
+		.iter()
+		.filter(|w| w.output == focused.output)
+		.collect::<Vec<_>>();
+	let Some(index) = on_output.iter().position(|w| w.id == focused.id) else {
+		return Ok(());
+	};
+	let neighbor = match direction {
+		Direction::Left => index.checked_sub(1).and_then(|i| on_output.get(i)),
+		Direction::Right => on_output.get(index + 1),
+	};
+	let Some(neighbor) = neighbor else {
+		return Ok(());
+	};
+
+	let (Some((num, label)), Some((neighbor_num, neighbor_label))) =
+		(split_number(&focused.name), split_number(&neighbor.name))
+	else {
+		return Ok(());
+	};
+	if num == neighbor_num {
+		return Ok(());
+	}
+
+	// Rename through a temporary name, since e.g. "1" and "2" would otherwise
+	// collide halfway through the swap. A non-numeric name sorts last, which
+	// is harmless because it only exists until the end of this command.
+	let temporary = "deepsixr-workspace-move";
+	i3.run_command(format!(
+		"rename workspace {} to {}; rename workspace {} to {}; rename workspace {} to {}",
+		quote(&focused.name),
+		quote(temporary),
+		quote(&neighbor.name),
+		quote(&format!("{num}{neighbor_label}")),
+		quote(temporary),
+		quote(&format!("{neighbor_num}{label}")),
+	))?;
+	Ok(())
+}
+
+/// Split a workspace name into its leading number and the rest, the way i3
+/// derives a workspace's number. Returns None for unnumbered workspaces.
+fn split_number(name: &str) -> Option<(u32, &str)> {
+	let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+	let num = name[..digits].parse::<u32>().ok()?;
+	(num <= i32::MAX as u32).then_some((num, &name[digits..]))
+}
+
+/// Quote a string for use as an argument in an i3 command.
+fn quote(s: &str) -> String {
+	format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 enum AdjacentWorkspace<'a> {
