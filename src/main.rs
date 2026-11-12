@@ -15,6 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod overview;
+mod select;
 
 /// Open the layout overview on its own thread, unless it's already open.
 fn open_overview() {
@@ -51,7 +52,7 @@ fn main() -> () {
 			event::Event::Binding(event::BindingData {
 				binding: event::BindingObject { command, .. },
 				..
-			}) => match command.as_ref() {
+			}) => for command in nops(&command) { match command {
 				"nop workspace-stash-unstash" => stash_workspace(&mut i3c, &mut stash)
 					.unwrap_or_else(|e| eprintln!("Failed to stash workspace: {}", e)),
 				"nop workspace-switcher-right" => workspace_switch(&mut i3c, Direction::Right)
@@ -65,11 +66,35 @@ fn main() -> () {
 				"nop window-pop-right" => window_pop_right(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to pop window: {}", e)),
 				"nop layout-overview" => open_overview(),
+				"nop select-toggle" => select::toggle(&mut i3c)
+					.unwrap_or_else(|e| eprintln!("Failed to toggle selection: {}", e)),
+				"nop select-clear" => select::clear(&mut i3c)
+					.unwrap_or_else(|e| eprintln!("Failed to clear selection: {}", e)),
+				"nop select-group" => select::group(&mut i3c)
+					.unwrap_or_else(|e| eprintln!("Failed to group selection: {}", e)),
+				c if c.starts_with("nop select-container ") => {
+					match select::Kind::parse(&c["nop select-container ".len()..]) {
+						Some(kind) => select::container(&mut i3c, kind)
+							.unwrap_or_else(|e| eprintln!("Failed to make container: {}", e)),
+						None => eprintln!("Unknown container kind: {}", c),
+					}
+				}
 				_ => (),
-			},
+			}},
 			_ => (),
 		}
 	}
+}
+
+/// The nop commands in a binding's command chain, e.g. the "nop select-toggle"
+/// in "mark --add _sel_click, nop select-toggle". Other commands in the chain
+/// have already been run by i3.
+fn nops(command: &str) -> Vec<&str> {
+	command
+		.split([',', ';'])
+		.map(str::trim)
+		.filter(|c| c.starts_with("nop "))
+		.collect()
 }
 
 #[derive(thiserror::Error, Debug)]
