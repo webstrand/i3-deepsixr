@@ -2,8 +2,8 @@
 //! recoloring the title. Other commands can act on all of it through
 //! [con_mark="^sel_"].
 //!
-//!   nop select-toggle            add/remove the window marked _sel_click (the
-//!                                Ctrl+click binding marks it, so clicking
+//!   nop select-toggle            add/remove the window the binding acted on:
+//!                                the clicked one for a mouse binding (which
 //!                                never moves focus), else the focused one
 //!   nop select-clear             empty the selection
 //!   nop select-group             wrap the selection in a new container, in
@@ -99,29 +99,33 @@ pub fn clear(i3: &mut I3Stream) -> io::Result<()> {
 	run(i3, &unselect(&ids)[2..])
 }
 
-pub fn toggle(i3: &mut I3Stream) -> io::Result<()> {
+/// Toggle `target`, the con the binding acted on (the binding event's con_id).
+/// Without it (an i3 that doesn't send con_id), a window the binding marked
+/// _sel_click, else the focused con.
+pub fn toggle(i3: &mut I3Stream, target: Option<usize>) -> io::Result<()> {
 	let tree = i3.get_tree()?;
 	let nodes = all(&tree);
 	let mut cmd = String::new();
-	let target = match nodes.iter().find(|n| has_mark(n, |m| m == CLICK_MARK)) {
-		Some(clicked) => {
-			cmd += &format!("unmark {CLICK_MARK}; ");
-			// The focused window counts as already selected: starting a
-			// selection by Ctrl+clicking another window selects both.
-			if selected(&tree).is_empty() {
-				if let Some(f) = nodes.iter().find(|n| n.focused && is_window(n)) {
-					if f.id != clicked.id {
-						cmd += &format!("[con_id={0}] mark --add sel_{0}, title_format \"{HL}\"; ", f.id);
-					}
-				}
-			}
-			*clicked
-		}
-		None => match nodes.iter().find(|n| n.focused) {
-			Some(f) => *f,
-			None => return Ok(()),
-		},
+	let clicked = nodes.iter().find(|n| has_mark(n, |m| m == CLICK_MARK));
+	if clicked.is_some() {
+		cmd += &format!("unmark {CLICK_MARK}; ");
+	}
+	let target = target
+		.and_then(|id| nodes.iter().find(|n| n.id == id))
+		.or(clicked)
+		.or_else(|| nodes.iter().find(|n| n.focused));
+	let Some(target) = target else {
+		return Ok(());
 	};
+	// The focused window counts as already selected: starting a selection by
+	// Ctrl+clicking another window selects both.
+	if selected(&tree).is_empty() {
+		if let Some(f) = nodes.iter().find(|n| n.focused && is_window(n)) {
+			if f.id != target.id {
+				cmd += &format!("[con_id={0}] mark --add sel_{0}, title_format \"{HL}\"; ", f.id);
+			}
+		}
+	}
 	let id = target.id;
 	if has_mark(target, |m| m == format!("sel_{id}")) {
 		cmd += &format!("[con_id={id}] unmark sel_{id}, title_format \"%title\"");

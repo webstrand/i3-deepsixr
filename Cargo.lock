@@ -26,6 +26,8 @@ version = "0.1.0"
 dependencies = [
  "i3_ipc",
  "nix",
+ "serde",
+ "serde_json",
  "thiserror",
  "x11rb",
 ]

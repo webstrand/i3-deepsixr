@@ -1,5 +1,5 @@
 #![feature(error_generic_member_access)]
-use i3_ipc::{event, reply, I3Stream};
+use i3_ipc::{event, reply, I3Stream, I3IPC};
 use nix::sys::memfd::memfd_create;
 use nix::sys::memfd::MemFdCreateFlag;
 use std::backtrace::Backtrace;
@@ -46,13 +46,22 @@ fn main() -> () {
 		I3Stream::conn_sub(&[]).expect("Failed to connect command dispatcher to i3/sway ipc");
 
 	println!("running!");
-	for event in i3.listen() {
-		println!("saw event");
-		match event.expect("failed to read event") {
-			event::Event::Binding(event::BindingData {
-				binding: event::BindingObject { command, .. },
-				..
-			}) => for command in nops(&command) { match command {
+	loop {
+		// Binding events are decoded here rather than by i3_ipc, which drops
+		// the con_id field our i3 adds.
+		let (kind, payload) = i3.decode_msg().expect("failed to read event");
+		if kind != BINDING_EVENT {
+			continue;
+		}
+		let event: BindingEvent = match serde_json::from_slice(&payload) {
+			Ok(e) => e,
+			Err(e) => {
+				eprintln!("Unreadable binding event: {}", e);
+				continue;
+			}
+		};
+		for command in nops(&event.binding.command) {
+			match command {
 				"nop workspace-stash-unstash" => stash_workspace(&mut i3c, &mut stash)
 					.unwrap_or_else(|e| eprintln!("Failed to stash workspace: {}", e)),
 				"nop workspace-switcher-right" => workspace_switch(&mut i3c, Direction::Right)
@@ -66,7 +75,7 @@ fn main() -> () {
 				"nop window-pop-right" => window_pop_right(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to pop window: {}", e)),
 				"nop layout-overview" => open_overview(),
-				"nop select-toggle" => select::toggle(&mut i3c)
+				"nop select-toggle" => select::toggle(&mut i3c, event.con_id)
 					.unwrap_or_else(|e| eprintln!("Failed to toggle selection: {}", e)),
 				"nop select-clear" => select::clear(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to clear selection: {}", e)),
@@ -80,15 +89,31 @@ fn main() -> () {
 					}
 				}
 				_ => (),
-			}},
-			_ => (),
+			}
 		}
 	}
 }
 
-/// The nop commands in a binding's command chain, e.g. the "nop select-toggle"
-/// in "mark --add _sel_click, nop select-toggle". Other commands in the chain
-/// have already been run by i3.
+/// The binding event type: event messages have the high bit set.
+const BINDING_EVENT: u32 = (1 << 31) | 5;
+
+#[derive(serde::Deserialize)]
+struct BindingEvent {
+	binding: BindingCommand,
+	/// The container the binding acted on: the clicked one for mouse
+	/// bindings, else the focused one. Only sent by our patched i3.
+	#[serde(default)]
+	con_id: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct BindingCommand {
+	command: String,
+}
+
+/// The nop commands in a binding's command chain, e.g. the "nop foo" in
+/// "mark --add bar, nop foo". Other commands in the chain have already been
+/// run by i3.
 fn nops(command: &str) -> Vec<&str> {
 	command
 		.split([',', ';'])

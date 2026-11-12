@@ -7,6 +7,8 @@ edition = "2024"
 
 [dependencies]
 i3_ipc = "0.16.0"
+serde = { version = "1.0.203", features = ["derive"] }
+serde_json = "1.0.117"
 nix = { version = "0.29.0", features = ["fs"] }
 thiserror = "1.0.61"
 x11rb = { version = "0.14.0", features = ["composite", "render"] }
