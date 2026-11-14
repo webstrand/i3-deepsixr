@@ -66,6 +66,8 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
 				"nop window-pop-right" => window_pop_right(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to pop window: {}", e)),
+				"nop scratchpad-show" => scratchpad_show(&mut i3c)
+					.unwrap_or_else(|e| eprintln!("Failed to show scratchpad: {}", e)),
 				"nop layout-overview" => open_overview(),
 				"nop select-toggle" => select::toggle(&mut i3c, event.con_id)
 					.unwrap_or_else(|e| eprintln!("Failed to toggle selection: {}", e)),
@@ -261,6 +263,50 @@ fn stash_workspace(i3: &mut I3Stream) -> Result<(), StashWorkspaceError> {
       }
 	}
 	Ok(())
+}
+
+/// i3's `scratchpad show` without criteria, except that stashed workspaces are
+/// never brought up. i3 would otherwise cycle through them along with the
+/// ordinary scratchpad windows, since a stash is a scratchpad container too.
+///
+/// While any scratchpad window is visible, i3 only hides, focuses or fetches
+/// visible ones, and stashes are never visible, so the command is passed on
+/// unchanged. Otherwise i3 would show the first container on __i3_scratch;
+/// here the first one that isn't a stash is shown instead, by criteria.
+fn scratchpad_show(i3: &mut I3Stream) -> io::Result<()> {
+	let tree = i3.get_tree()?;
+	let workspaces = all_workspaces(&tree);
+
+	let visible = workspaces
+		.iter()
+		.filter(|ws| ws.name.as_deref() != Some("__i3_scratch"))
+		.flat_map(|ws| &ws.floating_nodes)
+		.any(|f| f.scratchpad_state != reply::ScratchpadState::None);
+	if visible {
+		i3.run_command("scratchpad show")?;
+		return Ok(());
+	}
+
+	let stashed = stashes(&tree).iter().map(|s| s.con_id).collect::<Vec<_>>();
+	let next = workspaces
+		.iter()
+		.find(|ws| ws.name.as_deref() == Some("__i3_scratch"))
+		.into_iter()
+		.flat_map(|scratch| &scratch.floating_nodes)
+		.filter(|f| !f.nodes.iter().any(|n| stashed.contains(&n.id)))
+		// i3 matches the criteria against the floating container's child.
+		.find_map(|f| f.nodes.first());
+	if let Some(next) = next {
+		i3.run_command(format!("[con_id={}] scratchpad show", next.id))?;
+	}
+	Ok(())
+}
+
+fn all_workspaces(node: &reply::Node) -> Vec<&reply::Node> {
+	if node.node_type == reply::NodeType::Workspace {
+		return vec![node];
+	}
+	node.nodes.iter().flat_map(all_workspaces).collect()
 }
 
 #[derive(thiserror::Error, Debug)]
