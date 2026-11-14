@@ -33,6 +33,10 @@ enum OverviewError {
 	NoScreen(usize),
 	#[error("the X server reports keycodes from {min} to {max}")]
 	KeycodeRange { min: u8, max: u8 },
+	#[error("no picture format for the root visual")]
+	NoRootFormat,
+	#[error("no format for frame visual")]
+	NoFrameFormat,
 }
 
 /// Padding between a box's border and its children.
@@ -126,7 +130,7 @@ pub fn run() -> Result<()> {
 
 	let formats = conn.render_query_pict_formats()?.reply()?;
 	let root_format =
-		format_for_visual(&formats, root_visual).ok_or("no picture format for the root visual")?;
+		format_for_visual(&formats, root_visual).ok_or(OverviewError::NoRootFormat)?;
 
 	let font = conn.generate_id()?;
 	let have_font = conn.open_font(font, b"fixed")?.check().is_ok();
@@ -429,7 +433,7 @@ fn draw_snapshot(
 		return Ok(false);
 	}
 	let geometry = conn.get_geometry(frame)?.reply()?;
-	let format = format_for_visual(formats, attrs.visual).ok_or("no format for frame visual")?;
+	let format = format_for_visual(formats, attrs.visual).ok_or(OverviewError::NoFrameFormat)?;
 
 	let pixmap = conn.generate_id()?;
 	conn.composite_name_window_pixmap(frame, pixmap)?.check()?;
