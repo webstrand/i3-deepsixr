@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod overview;
 mod select;
 mod stash;
+mod tick;
 
 /// Open the layout overview on its own thread, unless it's already open.
 fn open_overview() {
@@ -67,6 +68,14 @@ fn main() -> () {
 				_ => return,
 			}
 		}
+		if kind == TICK_EVENT {
+			match serde_json::from_slice::<TickEvent>(&payload) {
+				Ok(TickEvent { payload }) => tick::handle(&mut i3c, &payload)
+					.unwrap_or_else(|e| eprintln!("Failed to run tick command: {}", e)),
+				Err(e) => eprintln!("Unreadable tick event: {}", e),
+			}
+			continue;
+		}
 		if kind != BINDING_EVENT {
 			continue;
 		}
@@ -115,6 +124,12 @@ fn main() -> () {
 /// The binding event type: event messages have the high bit set.
 const BINDING_EVENT: u32 = (1 << 31) | 5;
 const SHUTDOWN_EVENT: u32 = (1 << 31) | 6;
+const TICK_EVENT: u32 = (1 << 31) | 7;
+
+#[derive(serde::Deserialize)]
+struct TickEvent {
+	payload: String,
+}
 
 #[derive(serde::Deserialize)]
 struct ShutdownEvent {
@@ -138,8 +153,12 @@ enum StartupError {
 /// The daemon's two connections to i3: one subscribed to events, and one to
 /// send commands on.
 fn connect_daemon() -> Result<(I3Stream, I3Stream), StartupError> {
-	let events = connect(&[event::Subscribe::Binding, event::Subscribe::Shutdown])
-		.map_err(StartupError::ConnectListener)?;
+	let events = connect(&[
+		event::Subscribe::Binding,
+		event::Subscribe::Shutdown,
+		event::Subscribe::Tick,
+	])
+	.map_err(StartupError::ConnectListener)?;
 	let commands = connect(&[]).map_err(StartupError::ConnectDispatcher)?;
 	Ok((events, commands))
 }

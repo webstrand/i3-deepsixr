@@ -64,10 +64,16 @@ pub enum StashError {
 	I3Error(#[from] io::Error),
 	#[error("no focused workspace was found")]
 	NoFocusedWorkspace,
-	#[error("focused workspace was not found in tree")]
-	FocusedWorkspaceNotInTree,
-	#[error("focused workspace did not have a Con child")]
-	WorkspaceMissingCon,
+	#[error("no workspace is named {0:?}")]
+	NoSuchWorkspace(String),
+	#[error("workspace {0:?} was not found in tree")]
+	WorkspaceNotInTree(String),
+	#[error("workspace {0:?} did not have a Con child")]
+	WorkspaceMissingCon(String),
+	#[error("a stash needs a name, not only a number: {0:?}")]
+	EmptyName(String),
+	#[error("a stash is already named {0:?}")]
+	NameTaken(String),
 	#[error("no stash is named {0:?}")]
 	NoSuchStash(String),
 	#[error("failed to encode the stash mark: {0}")]
@@ -86,7 +92,10 @@ pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 		Some(name) if stashes.iter().any(|s| s.name == name) => {
 			Some(format!("a stash is already named {}", escape_markup(name)))
 		}
-		Some(name) => return stash(&mut i3, name),
+		Some(name) => {
+			let focused = focused_workspace(&mut i3)?;
+			return stash(&mut i3, &focused.name, name);
+		}
 		None => None,
 	};
 	let focused = focused_workspace(&mut i3)?;
@@ -162,20 +171,35 @@ fn focused_workspace(i3: &mut I3Stream) -> Result<reply::Workspace, StashError> 
 		.ok_or(StashError::NoFocusedWorkspace)
 }
 
-/// Move the focused workspace's tiled contents, layout included, into the
-/// scratchpad as one container. `split toggle` on a workspace with several
-/// children makes i3 wrap them all in a new container; with one child, that
-/// child is moved as is.
-fn stash(i3: &mut I3Stream, stash_name: &str) -> Result<(), StashError> {
-	let workspace = focused_workspace(i3)?;
+/// Move a workspace's tiled contents, layout included, into the scratchpad as
+/// one container, stashed under the label of `stash_name`. `split toggle` on a
+/// workspace with several children makes i3 wrap them all in a new container;
+/// with one child, that child is moved as is. If the workspace had focus,
+/// focus moves to its neighbor.
+pub fn stash(i3: &mut I3Stream, workspace_name: &str, stash_name: &str) -> Result<(), StashError> {
+	let stash_name = match label(stash_name) {
+		"" => return Err(StashError::EmptyName(stash_name.to_string())),
+		label => label,
+	};
+	if stashes(&i3.get_tree()?)
+		.iter()
+		.any(|s| s.name == stash_name)
+	{
+		return Err(StashError::NameTaken(stash_name.to_string()));
+	}
+	let workspace = i3
+		.get_workspaces()?
+		.into_iter()
+		.find(|w| w.name == workspace_name)
+		.ok_or_else(|| StashError::NoSuchWorkspace(workspace_name.to_string()))?;
 	i3.run_command(format!("[con_id={}] split toggle", workspace.id))?;
 	let root = i3.get_tree()?;
 
 	let &reply::Node { id: con_id, .. } = find_in_tree(&root, workspace.id)
-		.ok_or(StashError::FocusedWorkspaceNotInTree)?
+		.ok_or_else(|| StashError::WorkspaceNotInTree(workspace.name.clone()))?
 		.nodes
-		.get(0)
-		.ok_or(StashError::WorkspaceMissingCon)?;
+		.first()
+		.ok_or_else(|| StashError::WorkspaceMissingCon(workspace.name.clone()))?;
 
 	let json = serde_json::to_string(&(stash_name, label(&workspace.name)))
 		.map_err(StashError::EncodeMark)?;
@@ -185,7 +209,9 @@ fn stash(i3: &mut I3Stream, stash_name: &str) -> Result<(), StashError> {
 		quote(&mark)
 	))?;
 
-	if let Err(WorkspaceSwitchError::NotFound) = workspace_switch(i3, Direction::Left) {
+	if workspace.focused
+		&& let Err(WorkspaceSwitchError::NotFound) = workspace_switch(i3, Direction::Left)
+	{
 		let _ = workspace_switch(i3, Direction::Right);
 	}
 	Ok(())
@@ -204,7 +230,7 @@ fn label(name: &str) -> &str {
 /// Unstash into a new workspace directly right of the focused one on its
 /// output, named by a number and the label of the chosen name. Any number in
 /// the chosen name is dropped.
-fn unstash(i3: &mut I3Stream, stash_name: &str, chosen_name: &str) -> Result<(), StashError> {
+pub fn unstash(i3: &mut I3Stream, stash_name: &str, chosen_name: &str) -> Result<(), StashError> {
 	let stash = stashes(&i3.get_tree()?)
 		.into_iter()
 		.find(|s| s.name == stash_name)
