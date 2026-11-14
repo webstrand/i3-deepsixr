@@ -81,10 +81,10 @@ fn selected(tree: &Node) -> Vec<usize> {
 		.collect()
 }
 
-/// Commands that drop the selection highlight and marks for `ids`, each
-/// starting with "; ". title_format goes first: it outlives the mark.
+/// Commands that drop the selection highlight and marks for `ids`.
+/// title_format goes first: it outlives the mark.
 fn unselect(ids: &[usize]) -> String {
-	let mut out = String::from("; [con_mark=\"^sel_\"] title_format \"%title\"");
+	let mut out = String::from("[con_mark=\"^sel_\"] title_format \"%title\"");
 	for id in ids {
 		out += &format!("; unmark sel_{id}");
 	}
@@ -96,7 +96,7 @@ pub fn clear(i3: &mut I3Stream) -> io::Result<()> {
 	if ids.is_empty() {
 		return Ok(());
 	}
-	run(i3, &unselect(&ids)[2..])
+	run(i3, &unselect(&ids))
 }
 
 /// Toggle `target`, the con the binding acted on (the binding event's con_id).
@@ -184,17 +184,18 @@ fn by_position(tree: &Node, axis: Axis, ids: &[usize]) -> Vec<usize> {
 /// `anchor` and swapping the two, then chaining after it.
 fn arrange(anchor: usize, order: &[usize]) -> String {
 	let k = order.iter().position(|&id| id == anchor).unwrap_or(0);
+	let (before, after) = order.split_at_checked(k).unwrap_or((order, &[]));
 	let mut out = format!("[con_id={anchor}] mark --add _sel_anchor");
-	if k > 0 {
-		out += &format!("; [con_id={}] move container to mark _sel_anchor", order[0]);
-		out += &format!("; [con_id={anchor}] swap container with con_id {}", order[0]);
-		for i in 1..k {
-			out += &format!("; [con_id={}] mark --add _sel_prev", order[i - 1]);
-			out += &format!("; [con_id={}] move container to mark _sel_prev; unmark _sel_prev", order[i]);
+	if let Some(first) = before.first() {
+		out += &format!("; [con_id={first}] move container to mark _sel_anchor");
+		out += &format!("; [con_id={anchor}] swap container with con_id {first}");
+		for (prev, id) in before.iter().zip(before.iter().skip(1)) {
+			out += &format!("; [con_id={prev}] mark --add _sel_prev");
+			out += &format!("; [con_id={id}] move container to mark _sel_prev; unmark _sel_prev");
 		}
 	}
 	// Each move lands just after the anchor, so go in reverse.
-	for id in order[k + 1..].iter().rev() {
+	for id in after.iter().skip(1).rev() {
 		out += &format!("; [con_id={id}] move container to mark _sel_anchor");
 	}
 	out + "; unmark _sel_anchor"
@@ -208,20 +209,22 @@ pub fn group(i3: &mut I3Stream) -> io::Result<()> {
 	};
 	// Split along the direction the first window's siblings already run, so
 	// the group takes its place without turning the layout sideways.
-	let parent = path_to(&tree, first).and_then(|p| p.len().checked_sub(2).map(|i| p[i]));
+	let parent = path_to(&tree, first).and_then(|p| p.iter().rev().nth(1).copied());
 	let (dir, axis) = match parent.map(|p| &p.layout) {
 		Some(NodeLayout::SplitV | NodeLayout::Stacked) => ("v", Axis::Y),
 		_ => ("h", Axis::X),
 	};
 	let ids_sorted = by_position(&tree, axis, &ids);
-	let anchor = ids_sorted[0];
+	let Some((anchor, rest)) = ids_sorted.split_first() else {
+		return Ok(());
+	};
 	let mut cmd = format!("[con_id={anchor}] split {dir}, mark --add _sel_group");
 	// Each move lands just after the anchor, so go in reverse to keep order.
-	for id in ids_sorted[1..].iter().rev() {
+	for id in rest.iter().rev() {
 		cmd += &format!("; [con_id={id}] move container to mark _sel_group");
 	}
 	cmd += "; unmark _sel_group";
-	cmd += &unselect(&ids);
+	cmd += &format!("; {}", unselect(&ids));
 	run(i3, &cmd)
 }
 
@@ -297,7 +300,9 @@ pub fn container(i3: &mut I3Stream, kind: Kind) -> io::Result<()> {
 	let Some(path) = all(&tree).into_iter().find(|n| n.focused).and_then(|f| path_to(&tree, f.id)) else {
 		return Ok(());
 	};
-	let focused = *path.last().unwrap();
+	let Some((&focused, ancestors)) = path.split_last() else {
+		return Ok(());
+	};
 	let focus = focused.id;
 	let floating = path.iter().any(|n| n.node_type == NodeType::FloatingCon);
 
@@ -313,10 +318,10 @@ pub fn container(i3: &mut I3Stream, kind: Kind) -> io::Result<()> {
 		return run(i3, kind.fallback());
 	}
 
-	if !focused.nodes.is_empty() {
+	if let Some(child) = focused.nodes.first() {
 		// A focused container: change its own layout. "layout" acts on the
 		// parent of its target, so target a child to keep focus where it is.
-		let mut cmd = format!("[con_id={}] {}", focused.nodes[0].id, kind.own());
+		let mut cmd = format!("[con_id={}] {}", child.id, kind.own());
 		if !others.is_empty() {
 			// Add the selection to the end of the container. Moving to a mark
 			// on a window lands right after it; on a split container it would
@@ -327,7 +332,7 @@ pub fn container(i3: &mut I3Stream, kind: Kind) -> io::Result<()> {
 				cmd += &format!("; [con_id={id}] move container to mark _sel_anchor");
 			}
 			cmd += "; unmark _sel_anchor";
-			cmd += &unselect(&ids);
+			cmd += &format!("; {}", unselect(&ids));
 		}
 		cmd += &format!("; [con_id={focus}] focus");
 		return run(i3, &cmd);
@@ -338,7 +343,7 @@ pub fn container(i3: &mut I3Stream, kind: Kind) -> io::Result<()> {
 		run(i3, kind.fallback())?;
 		// The focused window was the whole selection, so it's been used up.
 		if !ids.is_empty() {
-			run(i3, &unselect(&ids)[2..])?;
+			run(i3, &unselect(&ids))?;
 		}
 		return Ok(());
 	}
@@ -350,7 +355,7 @@ pub fn container(i3: &mut I3Stream, kind: Kind) -> io::Result<()> {
 	// itself) and that wrapper's parent.
 	let mut outer = focus;
 	let mut parent = None;
-	for p in path[..path.len() - 1].iter().rev() {
+	for p in ancestors.iter().rev() {
 		if p.node_type == NodeType::Workspace || children(p).filter(|c| live(c, &others)).count() != 1 {
 			parent = Some(p.id);
 			break;
@@ -375,7 +380,7 @@ pub fn container(i3: &mut I3Stream, kind: Kind) -> io::Result<()> {
 		cmd += &format!("; [con_id={focus}] {layout}");
 	}
 	cmd += &format!("; {}", arrange(focus, &order));
-	cmd += &unselect(&ids);
+	cmd += &format!("; {}", unselect(&ids));
 	cmd += &format!("; [con_id={focus}] focus; focus parent");
 	run(i3, &cmd)?;
 
