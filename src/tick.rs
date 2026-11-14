@@ -1,5 +1,6 @@
 //! Commands sent to the daemon as i3 tick events, e.g.
-//! `i3-msg -t send_tick 'deepsixr workspace-stash "4:spotify" "music"'`.
+//! `i3-msg -t send_tick 'deepsixr workspace-stash "4:spotify" "music"'`, or
+//! `... workspace-stash "music"` for the focused workspace.
 //! i3 sends no event for a `nop` run over IPC, only for one run by a key or
 //! mouse binding, but it passes a tick's payload on to every subscriber.
 //!
@@ -39,7 +40,7 @@ pub enum TickError {
 	#[error("{command} takes {expected} arguments, got {got}")]
 	Arity {
 		command: &'static str,
-		expected: usize,
+		expected: &'static str,
 		got: usize,
 	},
 	#[error(transparent)]
@@ -60,18 +61,19 @@ pub fn handle(i3: &mut I3Stream, payload: &str) -> Result<(), TickError> {
 	};
 	match command.as_str() {
 		"workspace-stash" => match args {
-			[workspace, name] => Ok(stash::stash(i3, workspace, name)?),
-			_ => Err(arity("workspace-stash", 2, args)),
+			[name] => Ok(stash::stash(i3, None, name)?),
+			[workspace, name] => Ok(stash::stash(i3, Some(workspace), name)?),
+			_ => Err(arity("workspace-stash", "1 or 2", args)),
 		},
 		"workspace-unstash" => match args {
 			[name, workspace] => Ok(stash::unstash(i3, name, workspace)?),
-			_ => Err(arity("workspace-unstash", 2, args)),
+			_ => Err(arity("workspace-unstash", "2", args)),
 		},
 		_ => Err(TickError::UnknownCommand(command.clone())),
 	}
 }
 
-fn arity(command: &'static str, expected: usize, args: &[String]) -> TickError {
+fn arity(command: &'static str, expected: &'static str, args: &[String]) -> TickError {
 	TickError::Arity {
 		command,
 		expected,

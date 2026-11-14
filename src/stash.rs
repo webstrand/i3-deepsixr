@@ -59,6 +59,8 @@ pub enum StashError {
 	I3Error(#[from] io::Error),
 	#[error("no workspace is named {0:?}")]
 	NoSuchWorkspace(String),
+	#[error("no workspace has focus")]
+	NoFocusedWorkspace,
 	#[error("workspace {0:?} was not found in tree")]
 	WorkspaceNotInTree(String),
 	#[error("workspace {0:?} did not have a Con child")]
@@ -76,9 +78,14 @@ pub enum StashError {
 /// Move a workspace's tiled contents, layout included, into the scratchpad as
 /// one container, stashed under the label of `stash_name`. `split toggle` on a
 /// workspace with several children makes i3 wrap them all in a new container;
-/// with one child, that child is moved as is. If the workspace had focus,
-/// focus moves to its neighbor.
-pub fn stash(i3: &mut I3Stream, workspace_name: &str, stash_name: &str) -> Result<(), StashError> {
+/// with one child, that child is moved as is. Without a workspace name, the
+/// focused workspace is stashed. If the workspace had focus, focus moves to
+/// its neighbor.
+pub fn stash(
+	i3: &mut I3Stream,
+	workspace_name: Option<&str>,
+	stash_name: &str,
+) -> Result<(), StashError> {
 	let stash_name = match label(stash_name) {
 		"" => return Err(StashError::EmptyName(stash_name.to_string())),
 		label => label,
@@ -89,11 +96,15 @@ pub fn stash(i3: &mut I3Stream, workspace_name: &str, stash_name: &str) -> Resul
 	{
 		return Err(StashError::NameTaken(stash_name.to_string()));
 	}
-	let workspace = i3
-		.get_workspaces()?
-		.into_iter()
-		.find(|w| w.name == workspace_name)
-		.ok_or_else(|| StashError::NoSuchWorkspace(workspace_name.to_string()))?;
+	let mut workspaces = i3.get_workspaces()?.into_iter();
+	let workspace = match workspace_name {
+		Some(name) => workspaces
+			.find(|w| w.name == name)
+			.ok_or_else(|| StashError::NoSuchWorkspace(name.to_string()))?,
+		None => workspaces
+			.find(|w| w.focused)
+			.ok_or(StashError::NoFocusedWorkspace)?,
+	};
 	i3.run_command(format!("[con_id={}] split toggle", workspace.id))?;
 	let root = i3.get_tree()?;
 

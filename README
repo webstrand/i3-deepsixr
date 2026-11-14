@@ -6,10 +6,11 @@ Stashing and unstashing are commands sent to the service as i3 tick events, sinc
 
 ```
 i3-msg -t send_tick 'deepsixr workspace-stash "4:spotify" "music"'
+i3-msg -t send_tick 'deepsixr workspace-stash "music"'
 i3-msg -t send_tick 'deepsixr workspace-unstash "music" "music"'
 ```
 
-`workspace-stash WORKSPACE NAME` moves the workspace's contents into the scratchpad as a stash named by the label of `NAME`, the part after any leading number and colon. `workspace-unstash STASH_NAME WORKSPACE_NAME` moves the stash into a new numbered workspace directly right of the focused one, labelled with the label of `WORKSPACE_NAME`, renumbering the workspaces after it if no number is free.
+`workspace-stash [WORKSPACE] NAME` moves the workspace's contents, or the focused workspace's, into the scratchpad as a stash named by the label of `NAME`, the part after any leading number and colon. `workspace-unstash STASH_NAME WORKSPACE_NAME` moves the stash into a new numbered workspace directly right of the focused one, labelled with the label of `WORKSPACE_NAME`, renumbering the workspaces after it if no number is free.
 
 A stash is recorded in a mark on its container: `_deepsixr-stash:` followed by a JSON array of the stash name and the label of the workspace it was stashed from. A front end, such as a pair of `rofi` script modes, lists the stashes from these marks:
 
