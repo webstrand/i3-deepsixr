@@ -3,6 +3,9 @@ use i3_ipc::{event, reply, I3Stream, I3IPC};
 use std::backtrace::Backtrace;
 use std::cmp;
 use std::io;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod overview;
@@ -33,17 +36,29 @@ fn main() -> () {
 		return;
 	}
 
-	let mut i3 = I3Stream::conn_sub(&[event::Subscribe::Binding])
+	let mut i3 = connect(&[event::Subscribe::Binding, event::Subscribe::Shutdown])
 		.expect("Failed to connect event listener to i3/sway ipc");
 
-	let mut i3c =
-		I3Stream::conn_sub(&[]).expect("Failed to connect command dispatcher to i3/sway ipc");
+	let mut i3c = connect(&[]).expect("Failed to connect command dispatcher to i3/sway ipc");
 
 	println!("running!");
 	loop {
 		// Binding events are decoded here rather than by i3_ipc, which drops
 		// the con_id field our i3 adds.
-		let (kind, payload) = i3.decode_msg().expect("failed to read event");
+		let (kind, payload) = match i3.decode_msg() {
+			Ok(msg) => msg,
+			// i3 went away without saying why, e.g. it crashed and restarted
+			// itself. If it's gone for good, the new process gives up.
+			Err(e) => restart(&args, &format!("lost the connection to i3: {}", e)),
+		};
+		if kind == SHUTDOWN_EVENT {
+			match serde_json::from_slice::<ShutdownEvent>(&payload) {
+				Ok(ShutdownEvent { change }) if change == "restart" => {
+					restart(&args, "i3 is restarting")
+				}
+				_ => return,
+			}
+		}
 		if kind != BINDING_EVENT {
 			continue;
 		}
@@ -90,6 +105,39 @@ fn main() -> () {
 
 /// The binding event type: event messages have the high bit set.
 const BINDING_EVENT: u32 = (1 << 31) | 5;
+const SHUTDOWN_EVENT: u32 = (1 << 31) | 6;
+
+#[derive(serde::Deserialize)]
+struct ShutdownEvent {
+	/// "restart" or "exit".
+	change: String,
+}
+
+/// How long a starting deepsixr waits for i3 to accept connections, which it
+/// doesn't for a moment while restarting.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn connect(events: &[event::Subscribe]) -> io::Result<I3Stream> {
+	let deadline = Instant::now() + CONNECT_TIMEOUT;
+	loop {
+		match I3Stream::conn_sub(events) {
+			Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+			result => return result,
+		}
+	}
+}
+
+/// Replace this process with a fresh deepsixr run the same way, so that i3
+/// restarting also restarts deepsixr and picks up a rebuilt binary. The
+/// program is looked up again by argv[0] for that reason, rather than through
+/// /proc/self/exe, which would keep running the old one. All state lives in
+/// i3's tree, so nothing is lost.
+fn restart(args: &[String], reason: &str) -> ! {
+	eprintln!("Restarting: {}", reason);
+	let error = Command::new(&args[0]).args(&args[1..]).exec();
+	eprintln!("Failed to restart: {}", error);
+	std::process::exit(1);
+}
 
 #[derive(serde::Deserialize)]
 struct BindingEvent {

@@ -20,6 +20,7 @@ bindsym $mod+plus exec --no-startup-id rofi -show stash -modi "stash:$HOME/deeps
 # Replaces "scratchpad show", which would also bring up stashed workspaces
 bindsym $mod+minus nop scratchpad-show
 
-# Start the service when i3 starts
+# Start the service when i3 starts. It restarts itself when i3 restarts
+# (picking up a rebuilt binary), so this is "exec" rather than "exec_always".
 exec --no-startup-id ~/deepsixr/target/debug/deepsixr
 ```
