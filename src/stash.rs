@@ -1,9 +1,7 @@
-//! Stashing whole workspaces into the scratchpad, driven from rofi.
-//!
-//! `deepsixr stash` and `deepsixr unstash` are rofi script modes (see
-//! rofi-script(5)), meant to be shown as two tabs of one rofi. All state lives
-//! in i3's tree, so the modes run as their own processes, independent of the
-//! daemon.
+//! Stashing whole workspaces into the scratchpad, as the daemon's
+//! workspace-stash and workspace-unstash tick commands. All state lives in
+//! marks in i3's tree, which is also where a front end, such as a rofi script,
+//! reads the stashes from.
 
 use crate::{
 	Direction, WorkspaceSwitchError, find_in_tree, number_right_of_focused, quote, split_number,
@@ -14,8 +12,8 @@ use std::io;
 
 /// Prefix of the mark that records a stash on its container. The rest of the
 /// mark is a JSON array of the stash name and the label of the workspace it
-/// was stashed from; workspace numbers are not kept, since unstashing picks a
-/// new one. Keeping this in i3's tree rather than in deepsixr lets stashes
+/// was stashed from, which front ends may offer as a name to unstash as;
+/// workspace numbers are not kept, since unstashing picks a new one. Keeping this in i3's tree rather than in deepsixr lets stashes
 /// outlive a restart of deepsixr (or an in-place restart of i3). The leading
 /// underscore keeps i3 from drawing the mark in title bars.
 const STASH_MARK: &str = "_deepsixr-stash:";
@@ -26,8 +24,6 @@ pub struct Stash {
 	mark: String,
 	/// A label, never empty.
 	name: String,
-	/// The label of the workspace it was stashed from, which may be empty.
-	from: String,
 }
 
 pub fn stashes(tree: &reply::Node) -> Vec<Stash> {
@@ -43,11 +39,10 @@ fn collect_stashes(node: &reply::Node, stashes: &mut Vec<Stash>) {
 				continue;
 			};
 			match serde_json::from_str::<(String, String)>(json) {
-				Ok((name, from)) => stashes.push(Stash {
+				Ok((name, _from)) => stashes.push(Stash {
 					con_id: node.id,
 					mark: mark.clone(),
 					name,
-					from,
 				}),
 				Err(e) => eprintln!("Unreadable stash mark {:?}: {}", mark, e),
 			}
@@ -62,8 +57,6 @@ fn collect_stashes(node: &reply::Node, stashes: &mut Vec<Stash>) {
 pub enum StashError {
 	#[error("Failed to command i3: {0}")]
 	I3Error(#[from] io::Error),
-	#[error("no focused workspace was found")]
-	NoFocusedWorkspace,
 	#[error("no workspace is named {0:?}")]
 	NoSuchWorkspace(String),
 	#[error("workspace {0:?} was not found in tree")]
@@ -78,97 +71,6 @@ pub enum StashError {
 	NoSuchStash(String),
 	#[error("failed to encode the stash mark: {0}")]
 	EncodeMark(#[source] serde_json::Error),
-}
-
-/// One step of the stash tab. Without a selection, it offers the label of the
-/// focused workspace's name, if it has one. A selection, offered or typed,
-/// stashes the focused workspace under its label unless that is empty or a
-/// stash already has it.
-pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
-	let mut i3 = I3Stream::conn_sub(&[])?;
-	let stashes = stashes(&i3.get_tree()?);
-	let message = match selection.map(label) {
-		Some("") => Some("a stash needs a name, not only a number".to_string()),
-		Some(name) if stashes.iter().any(|s| s.name == name) => {
-			Some(format!("a stash is already named {}", escape_markup(name)))
-		}
-		Some(name) => {
-			let focused = focused_workspace(&mut i3)?;
-			return stash(&mut i3, &focused.name, name);
-		}
-		None => None,
-	};
-	let focused = focused_workspace(&mut i3)?;
-	println!("\0prompt\x1fstash as");
-	if let Some(message) = message {
-		println!("\0message\x1f{message}");
-	}
-	match label(&focused.name) {
-		"" => {}
-		name => println!("{name}"),
-	}
-	Ok(())
-}
-
-/// rofi's ROFI_RETV for kb-custom-1 (Alt+1 by default), which the listing
-/// enables with use-hot-keys.
-const RETV_CUSTOM_1: u32 = 10;
-
-/// One step of the unstash tab. Without a selection, it lists the stashes.
-/// Selecting one unstashes it under its name. Selecting one with kb-custom-1
-/// instead asks for the label, offering the name and the label of the
-/// workspace it was stashed from; anything may also be typed. See `unstash` for where the workspace goes. rofi's ROFI_DATA
-/// tells the steps apart: rofi keeps it for the tab, so the listing sets it
-/// too, rather than leaving a stash name from an abandoned step.
-pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
-	let mut i3 = I3Stream::conn_sub(&[])?;
-	let data = std::env::var("ROFI_DATA").unwrap_or_default();
-	let retv = std::env::var("ROFI_RETV")
-		.ok()
-		.and_then(|r| r.parse::<u32>().ok());
-	let stashes = stashes(&i3.get_tree()?);
-	let selected = |name: &str| stashes.iter().find(|s| s.name == name);
-	match (selection, data.strip_prefix("as:")) {
-		(Some(workspace_name), Some(stash_name)) => unstash(&mut i3, stash_name, workspace_name)?,
-		(Some(name), None)
-			if let Some(stash) = selected(name)
-				&& retv != Some(RETV_CUSTOM_1) =>
-		{
-			unstash(&mut i3, &stash.name, &stash.name)?
-		}
-		(Some(name), None) if let Some(stash) = selected(name) => {
-			println!("\0prompt\x1funstash as");
-			println!("\0data\x1fas:{}", stash.name);
-			println!("{}", stash.name);
-			if !stash.from.is_empty() && stash.from != stash.name {
-				println!("{}", stash.from);
-			}
-		}
-		(selection, _) => {
-			println!("\0prompt\x1funstash");
-			println!("\0data\x1flist");
-			println!("\0use-hot-keys\x1ftrue");
-			if let Some(name) = selection {
-				println!("\0message\x1fno stash is named {}", escape_markup(name));
-			}
-			for stash in &stashes {
-				println!("{}", stash.name);
-			}
-		}
-	}
-	Ok(())
-}
-
-/// rofi renders the message as Pango markup.
-fn escape_markup(s: &str) -> String {
-	s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-fn focused_workspace(i3: &mut I3Stream) -> Result<reply::Workspace, StashError> {
-	i3.get_workspaces()?
-		.into_iter()
-		.find(|w| w.focused)
-		.ok_or(StashError::NoFocusedWorkspace)
 }
 
 /// Move a workspace's tiled contents, layout included, into the scratchpad as

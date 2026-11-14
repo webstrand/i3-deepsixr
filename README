@@ -1,9 +1,22 @@
 #### Introduction
 A service for `i3` that watches for `nop` keybindings with special command-words to trigger behavior. Supports left+right navigation of infinite workspaces per-output, as well as stashing and unstashing whole workspaces into the scratchpad.
 
-#### Dependencies
-The workspace stasher is a pair of `rofi` script modes, `deepsixr stash` and `deepsixr unstash`, shown as two tabs. A stash is unstashed into a new numbered workspace directly right of the focused one, renumbering the workspaces after it if no number is free. Enter unstashes under the stash's name; `kb-custom-1` (Alt+1 by default) prompts for another. It talks to i3 directly, so it works whether or not the service is running.
-  
+#### Stashing
+Stashing and unstashing are commands sent to the service as i3 tick events, since i3 sends no event for a `nop` run through `i3-msg`. A payload is `deepsixr`, a command and its arguments; an argument may be double-quoted, with `\"` and `\\` escaped, to hold spaces.
+
+```
+i3-msg -t send_tick 'deepsixr workspace-stash "4:spotify" "music"'
+i3-msg -t send_tick 'deepsixr workspace-unstash "music" "music"'
+```
+
+`workspace-stash WORKSPACE NAME` moves the workspace's contents into the scratchpad as a stash named by the label of `NAME`, the part after any leading number and colon. `workspace-unstash STASH_NAME WORKSPACE_NAME` moves the stash into a new numbered workspace directly right of the focused one, labelled with the label of `WORKSPACE_NAME`, renumbering the workspaces after it if no number is free.
+
+A stash is recorded in a mark on its container: `_deepsixr-stash:` followed by a JSON array of the stash name and the label of the workspace it was stashed from. A front end, such as a pair of `rofi` script modes, lists the stashes from these marks:
+
+```
+i3-msg -t get_marks | jq -r '.[] | select(startswith("_deepsixr-stash:")) | ltrimstr("_deepsixr-stash:") | fromjson | .[0]'
+```
+
 #### Usage
 After starting the application, it runs in the background and monitors i3 for `nop` commands. Here's how to set up your i3 configuration to use the app:
 
@@ -13,10 +26,6 @@ After starting the application, it runs in the background and monitors i3 for `n
 # Move left or right in the workspace list
 bindsym Mod1+Control+Right nop workspace-switcher-right
 bindsym Mod1+Control+Left  nop workspace-switcher-left
-
-# Open the workspace un/stasher. deepsixr must be on PATH here, since the
-# single quotes that keep i3 from splitting at the comma stop $HOME expanding.
-bindsym $mod+plus exec --no-startup-id "rofi -show stash -modi 'stash:deepsixr stash,unstash:deepsixr unstash'"
 
 # Replaces "scratchpad show", which would also bring up stashed workspaces
 bindsym $mod+minus nop scratchpad-show

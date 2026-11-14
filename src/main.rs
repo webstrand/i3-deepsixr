@@ -29,19 +29,6 @@ fn open_overview() {
 
 fn main() -> () {
 	let args = std::env::args().collect::<Vec<_>>();
-	let rofi_mode = match args.get(1).map(String::as_str) {
-		Some(name @ "stash") => Some((name, stash::rofi_stash as fn(_) -> _)),
-		Some(name @ "unstash") => Some((name, stash::rofi_unstash as fn(_) -> _)),
-		_ => None,
-	};
-	if let Some((name, mode)) = rofi_mode {
-		if let Err(e) = mode(args.get(2).map(String::as_str)) {
-			eprintln!("Failed to {}: {}", name, e);
-			std::process::exit(1);
-		}
-		return;
-	}
-
 	let (mut i3, mut i3c) = match connect_daemon() {
 		Ok(streams) => streams,
 		Err(e) => {
