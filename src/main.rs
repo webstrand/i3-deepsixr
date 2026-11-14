@@ -4,7 +4,6 @@ use nix::sys::memfd::memfd_create;
 use nix::sys::memfd::MemFdCreateFlag;
 use std::backtrace::Backtrace;
 use std::cmp;
-use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::io;
@@ -31,14 +30,7 @@ fn open_overview() {
 	});
 }
 
-struct Handle {
-	con_id: usize,
-	name: String,
-}
-
 fn main() -> () {
-	let mut stash: HashMap<String, Handle> = HashMap::new();
-
 	let mut i3 = I3Stream::conn_sub(&[event::Subscribe::Binding])
 		.expect("Failed to connect event listener to i3/sway ipc");
 
@@ -62,7 +54,7 @@ fn main() -> () {
 		};
 		for command in nops(&event.binding.command) {
 			match command {
-				"nop workspace-stash-unstash" => stash_workspace(&mut i3c, &mut stash)
+				"nop workspace-stash-unstash" => stash_workspace(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to stash workspace: {}", e)),
 				"nop workspace-switcher-right" => workspace_switch(&mut i3c, Direction::Right)
 					.unwrap_or_else(|e| eprintln!("Failed to switch workspace: {}", e)),
@@ -157,21 +149,62 @@ impl From<MyError> for MyErrorReal {
         }
     }
 }
-fn stash_workspace(
-	i3: &mut I3Stream,
-	stash: &mut HashMap<String, Handle>,
-) -> Result<(), StashWorkspaceError> {
+/// Prefix of the mark that records a stash on its container. The rest of the
+/// mark is a JSON array of the stash name and the name of the workspace it was
+/// stashed from. Keeping this in i3's tree rather than in deepsixr lets stashes
+/// outlive a restart of deepsixr (or an in-place restart of i3). The leading
+/// underscore keeps i3 from drawing the mark in title bars.
+const STASH_MARK: &str = "_deepsixr-stash:";
+
+/// A stashed workspace, as recorded by its mark.
+struct Stash {
+	con_id: usize,
+	mark: String,
+	name: String,
+	workspace: String,
+}
+
+fn stashes(tree: &reply::Node) -> Vec<Stash> {
+	let mut stashes = Vec::new();
+	collect_stashes(tree, &mut stashes);
+	stashes
+}
+
+fn collect_stashes(node: &reply::Node, stashes: &mut Vec<Stash>) {
+	if let Some(reply::Marks(marks)) = &node.marks {
+		for mark in marks {
+			let Some(json) = mark.strip_prefix(STASH_MARK) else {
+				continue;
+			};
+			match serde_json::from_str::<(String, String)>(json) {
+				Ok((name, workspace)) => stashes.push(Stash {
+					con_id: node.id,
+					mark: mark.clone(),
+					name,
+					workspace,
+				}),
+				Err(e) => eprintln!("Unreadable stash mark {:?}: {}", mark, e),
+			}
+		}
+	}
+	for child in node.nodes.iter().chain(&node.floating_nodes) {
+		collect_stashes(child, stashes);
+	}
+}
+
+fn stash_workspace(i3: &mut I3Stream) -> Result<(), StashWorkspaceError> {
 	let workspaces = i3.get_workspaces().map_err(StashWorkspaceError::I3Error)?;
 	let workspace = workspaces
 		.iter()
 		.find(|w| w.focused)
 		.expect("No focused workspace was found");
+	let stashes = stashes(&i3.get_tree().map_err(StashWorkspaceError::I3Error)?);
 
 	let stash_name = dmenu("stash or unstash:", |f| {
 		f.write(workspace.name.as_bytes())?;
 		f.write(b"\n")?;
-		for key in stash.keys() {
-			f.write(key.as_bytes())?;
+		for stash in &stashes {
+			f.write(stash.name.as_bytes())?;
 			f.write(b"\n")?;
 		}
 		Ok(())
@@ -179,25 +212,26 @@ fn stash_workspace(
 	.map_err(StashWorkspaceError::DmenuError)
 	.and_then(|x| x.ok_or(StashWorkspaceError::Aborted))?;
 
-	if let Some(Handle { name, con_id }) = stash.get(&stash_name) {
+	if let Some(stash) = stashes.iter().find(|s| s.name == stash_name) {
 		let workspace_name = dmenu("unstash as:", |f| {
-			f.write(name.as_bytes())?;
+			f.write(stash.workspace.as_bytes())?;
 			f.write(b"\n")?;
-			f.write(stash_name.as_bytes())?;
+			f.write(stash.name.as_bytes())?;
 			f.write(b"\n")?;
 			Ok(())
 		})
 		.map_err(StashWorkspaceError::DmenuError)
 		.and_then(|x| x.ok_or(StashWorkspaceError::Aborted))?;
-	
+
+		let con_id = stash.con_id;
 		i3.run_command(format!(
-			"[con_id={}] move to workspace {}; [con_id={}] floating disable",
-			con_id, workspace_name, con_id
+			"[con_id={con_id}] move to workspace {}; [con_id={con_id}] floating disable; unmark {}",
+			quote(&workspace_name),
+			quote(&stash.mark),
 		))
 		.map_err(StashWorkspaceError::I3Error)?;
-		stash.remove(&stash_name);
 
-		i3.run_command(format!("workspace {}", workspace_name))
+		i3.run_command(format!("workspace {}", quote(&workspace_name)))
 			.map_err(StashWorkspaceError::I3Error)?;
 	} else {
 
@@ -212,10 +246,15 @@ fn stash_workspace(
 			.get(0)
 			.ok_or(StashWorkspaceError::WorkspaceMissingCon)?;
 
-		i3.run_command(format!("[con_id={}] move scratchpad", con_id))
-			.map_err(StashWorkspaceError::I3Error)?;
-		let name = workspace.name.clone();
-		stash.insert(stash_name, Handle { name, con_id });
+		let mark = format!(
+			"{STASH_MARK}{}",
+			serde_json::to_string(&(&stash_name, &workspace.name)).expect("strings serialize")
+		);
+		i3.run_command(format!(
+			"[con_id={con_id}] mark --add {}; [con_id={con_id}] move scratchpad",
+			quote(&mark)
+		))
+		.map_err(StashWorkspaceError::I3Error)?;
 
       if let Err(WorkspaceSwitchError::NotFound) = workspace_switch(i3, Direction::Left) {
          let _ = workspace_switch(i3, Direction::Right);
