@@ -15,7 +15,7 @@ bindsym Mod1+Control+Right nop workspace-switcher-right
 bindsym Mod1+Control+Left  nop workspace-switcher-left
 
 # Open the workspace un/stasher
-bindsym $mod+plus exec --no-startup-id rofi -show stash -modi "stash:$HOME/deepsixr/target/debug/deepsixr stash,unstash:$HOME/deepsixr/target/debug/deepsixr unstash"
+bindsym $mod+plus exec --no-startup-id "rofi -show stash -modi 'stash:$HOME/deepsixr/target/debug/deepsixr stash,unstash:$HOME/deepsixr/target/debug/deepsixr unstash'"
 
 # Replaces "scratchpad show", which would also bring up stashed workspaces
 bindsym $mod+minus nop scratchpad-show
