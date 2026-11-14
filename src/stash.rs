@@ -70,6 +70,8 @@ pub enum StashError {
 	WorkspaceMissingCon,
 	#[error("no stash is named {0:?}")]
 	NoSuchStash(String),
+	#[error("failed to encode the stash mark: {0}")]
+	EncodeMark(#[source] serde_json::Error),
 }
 
 /// One step of the stash tab. Without a selection, it offers the label of the
@@ -175,10 +177,9 @@ fn stash(i3: &mut I3Stream, stash_name: &str) -> Result<(), StashError> {
 		.get(0)
 		.ok_or(StashError::WorkspaceMissingCon)?;
 
-	let mark = format!(
-		"{STASH_MARK}{}",
-		serde_json::to_string(&(stash_name, label(&workspace.name))).expect("strings serialize")
-	);
+	let json = serde_json::to_string(&(stash_name, label(&workspace.name)))
+		.map_err(StashError::EncodeMark)?;
+	let mark = format!("{STASH_MARK}{json}");
 	i3.run_command(format!(
 		"[con_id={con_id}] mark --add {}; [con_id={con_id}] move scratchpad",
 		quote(&mark)
