@@ -27,6 +27,17 @@ pub struct Stash {
 	workspace: String,
 }
 
+impl Stash {
+	/// What rofi shows for the stash: the label of its name, or the whole name
+	/// if it is only a number, as stashes made before labels were could be.
+	fn shown(&self) -> &str {
+		match label(&self.name) {
+			"" => &self.name,
+			label => label,
+		}
+	}
+}
+
 pub fn stashes(tree: &reply::Node) -> Vec<Stash> {
 	let mut stashes = Vec::new();
 	collect_stashes(tree, &mut stashes);
@@ -69,23 +80,29 @@ pub enum StashError {
 	NoSuchStash(String),
 }
 
-/// One step of the stash tab. Without a selection, it offers the focused
-/// workspace's name; a selection, offered or typed, stashes the focused
-/// workspace under that name unless a stash already has it.
+/// One step of the stash tab. Without a selection, it offers the label of the
+/// focused workspace's name, if it has one. A selection, offered or typed,
+/// stashes the focused workspace under its label unless that is empty or a
+/// stash is already shown under it.
 pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 	let mut i3 = I3Stream::conn_sub(&[])?;
 	let stashes = stashes(&i3.get_tree()?);
-	let taken = selection.filter(|name| stashes.iter().any(|s| s.name == *name));
-	match (selection, taken) {
-		(Some(name), None) => stash(&mut i3, name)?,
-		(_, taken) => {
-			let focused = focused_workspace(&mut i3)?;
-			println!("\0prompt\x1fstash as");
-			if let Some(name) = taken {
-				println!("\0message\x1fa stash is already named {}", escape_markup(name));
-			}
-			println!("{}", focused.name);
+	let message = match selection.map(label) {
+		Some("") => Some("a stash needs a name, not only a number".to_string()),
+		Some(name) if stashes.iter().any(|s| s.shown() == name) => {
+			Some(format!("a stash is already named {}", escape_markup(name)))
 		}
+		Some(name) => return stash(&mut i3, name),
+		None => None,
+	};
+	let focused = focused_workspace(&mut i3)?;
+	println!("\0prompt\x1fstash as");
+	if let Some(message) = message {
+		println!("\0message\x1f{message}");
+	}
+	match label(&focused.name) {
+		"" => {}
+		name => println!("{name}"),
 	}
 	Ok(())
 }
@@ -108,10 +125,17 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 		.ok()
 		.and_then(|r| r.parse::<u32>().ok());
 	let stashes = stashes(&i3.get_tree()?);
+	// Rows carry the full stash name as their info. Typed text has none, and
+	// is looked up by what the rows show.
+	let info = std::env::var("ROFI_INFO").ok();
+	let selected = |name: &str| match &info {
+		Some(info) => stashes.iter().find(|s| s.name == *info),
+		None => stashes.iter().find(|s| s.shown() == name),
+	};
 	match (selection, data.strip_prefix("as:")) {
 		(Some(workspace_name), Some(stash_name)) => unstash(&mut i3, stash_name, workspace_name)?,
 		(Some(name), None)
-			if let Some(stash) = stashes.iter().find(|s| s.name == name)
+			if let Some(stash) = selected(name)
 				&& retv != Some(RETV_CUSTOM_1) =>
 		{
 			let chosen = match label(&stash.name) {
@@ -120,7 +144,7 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 			};
 			unstash(&mut i3, &stash.name, chosen)?
 		}
-		(Some(name), None) if let Some(stash) = stashes.iter().find(|s| s.name == name) => {
+		(Some(name), None) if let Some(stash) = selected(name) => {
 			println!("\0prompt\x1funstash as");
 			println!("\0data\x1fas:{}", stash.name);
 			let (from, name) = (label(&stash.workspace), label(&stash.name));
@@ -139,7 +163,7 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 				println!("\0message\x1fno stash is named {}", escape_markup(name));
 			}
 			for stash in &stashes {
-				println!("{}", stash.name);
+				println!("{}\0info\x1f{}", stash.shown(), stash.name);
 			}
 		}
 	}
