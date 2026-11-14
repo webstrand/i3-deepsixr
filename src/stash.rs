@@ -5,7 +5,10 @@
 //! in i3's tree, so the modes run as their own processes, independent of the
 //! daemon.
 
-use crate::{find_in_tree, quote, workspace_switch, Direction, WorkspaceSwitchError};
+use crate::{
+	Direction, WorkspaceSwitchError, find_in_tree, number_right_of_focused, quote, split_number,
+	workspace_switch,
+};
 use i3_ipc::{reply, I3Stream};
 use std::io;
 
@@ -88,8 +91,9 @@ pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 }
 
 /// One step of the unstash tab. Without a selection, it lists the stashes.
-/// Selecting one asks for the workspace to unstash it as, offering the one it
-/// was stashed from and the stash's name; anything may also be typed. rofi's
+/// Selecting one asks for the label to unstash it under, offering the labels
+/// of the workspace it was stashed from and of the stash's name; anything may
+/// also be typed. See `unstash` for where the workspace goes. rofi's
 /// ROFI_DATA tells the steps apart: rofi keeps it for the tab, so the listing
 /// sets it too, rather than leaving a stash name from an abandoned step.
 pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
@@ -101,9 +105,12 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 		(Some(name), None) if let Some(stash) = stashes.iter().find(|s| s.name == name) => {
 			println!("\0prompt\x1funstash as");
 			println!("\0data\x1fas:{}", stash.name);
-			println!("{}", stash.workspace);
-			if stash.name != stash.workspace {
-				println!("{}", stash.name);
+			let (from, name) = (label(&stash.workspace), label(&stash.name));
+			if !from.is_empty() {
+				println!("{from}");
+			}
+			if !name.is_empty() && name != from {
+				println!("{name}");
 			}
 		}
 		(selection, _) => {
@@ -162,11 +169,30 @@ fn stash(i3: &mut I3Stream, stash_name: &str) -> Result<(), StashError> {
 	Ok(())
 }
 
-fn unstash(i3: &mut I3Stream, stash_name: &str, workspace_name: &str) -> Result<(), StashError> {
+/// The part of a workspace name after its number and the colon that usually
+/// follows, e.g. "spotify" for "4:spotify". An unnumbered name is returned
+/// whole.
+fn label(name: &str) -> &str {
+	match split_number(name) {
+		Some((_, rest)) => rest.strip_prefix(':').unwrap_or(rest),
+		None => name,
+	}
+}
+
+/// Unstash into a new workspace directly right of the focused one on its
+/// output, named by a number and the label of the chosen name. Any number in
+/// the chosen name is dropped.
+fn unstash(i3: &mut I3Stream, stash_name: &str, chosen_name: &str) -> Result<(), StashError> {
 	let stash = stashes(&i3.get_tree()?)
 		.into_iter()
 		.find(|s| s.name == stash_name)
 		.ok_or_else(|| StashError::NoSuchStash(stash_name.to_string()))?;
+	let num = number_right_of_focused(i3)?;
+	let workspace_name = match label(chosen_name) {
+		"" => num.to_string(),
+		label => format!("{num}:{label}"),
+	};
+	let workspace_name = workspace_name.as_str();
 	let con_id = stash.con_id;
 	i3.run_command(format!(
 		"[con_id={con_id}] move to workspace {}; [con_id={con_id}] floating disable; unmark {}",

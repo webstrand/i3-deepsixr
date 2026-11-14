@@ -372,6 +372,150 @@ fn window_pop_right(i3: &mut I3Stream) -> io::Result<()> {
 	Ok(())
 }
 
+/// Find a number for a new workspace directly right of the focused one on its
+/// output, renumbering other workspaces if need be, and return it. See
+/// `plan_right_of_focused`.
+fn number_right_of_focused(i3: &mut I3Stream) -> io::Result<i32> {
+	let workspaces = i3.get_workspaces()?;
+	let (num, renames) = plan_right_of_focused(
+		&workspaces
+			.iter()
+			.map(|w| Ws {
+				num: w.num,
+				name: &w.name,
+				output: &w.output,
+				focused: w.focused,
+			})
+			.collect::<Vec<_>>(),
+	);
+	let commands = renames
+		.iter()
+		.map(|(from, to)| format!("rename workspace {} to {}", quote(from), quote(to)))
+		.collect::<Vec<_>>();
+	if !commands.is_empty() {
+		i3.run_command(commands.join("; "))?;
+	}
+	Ok(num)
+}
+
+/// The fields of a workspace that `plan_right_of_focused` looks at.
+struct Ws<'a> {
+	num: i32,
+	name: &'a str,
+	output: &'a str,
+	focused: bool,
+}
+
+/// The number for a new workspace directly right of the focused one on its
+/// output, and the renames, in order, that free it. The smallest unused number
+/// between the focused workspace and its right neighbor is taken if there is
+/// one. Otherwise the workspaces numbered from the focused one's number plus
+/// one up to the next unused number are each moved up by one, which keeps
+/// their order on every output, and the freed number is taken. An unnumbered
+/// focused workspace sorts after every numbered one, so no number can follow
+/// it; the next number after all existing ones is taken then.
+fn plan_right_of_focused(workspaces: &[Ws]) -> (i32, Vec<(String, String)>) {
+	let used = workspaces
+		.iter()
+		.filter(|w| w.num >= 0)
+		.map(|w| w.num)
+		.collect::<Vec<_>>();
+	let max = used.iter().copied().max().unwrap_or(0);
+	let Some(focused) = workspaces.iter().find(|w| w.focused && w.num >= 0) else {
+		return (max + 1, Vec::new());
+	};
+
+	let upper = workspaces
+		.iter()
+		.filter(|w| w.output == focused.output && w.num > focused.num)
+		.map(|w| w.num)
+		.min()
+		.unwrap_or(i32::MAX);
+	if let Some(num) = (focused.num + 1..upper).find(|n| !used.contains(n)) {
+		return (num, Vec::new());
+	}
+
+	let target = focused.num + 1;
+	let free = (target..).find(|n| !used.contains(n)).unwrap_or(i32::MAX);
+	let mut shifted = workspaces
+		.iter()
+		.filter(|w| (target..free).contains(&w.num))
+		.filter_map(|w| Some((w, split_number(w.name)?)))
+		.collect::<Vec<_>>();
+	// Highest first, so that no rename collides with a name still in use.
+	shifted.sort_by_key(|(w, _)| cmp::Reverse(w.num));
+	let renames = shifted
+		.into_iter()
+		.map(|(w, (num, label))| (w.name.to_string(), format!("{}{label}", num + 1)))
+		.collect();
+	(target, renames)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Workspaces from (name, output), the first named `focused` having focus.
+	fn plan(workspaces: &[(&str, &str)], focused: &str) -> (i32, Vec<(String, String)>) {
+		let ws = workspaces
+			.iter()
+			.map(|&(name, output)| Ws {
+				num: split_number(name).map_or(-1, |(n, _)| n as i32),
+				name,
+				output,
+				focused: name == focused,
+			})
+			.collect::<Vec<_>>();
+		plan_right_of_focused(&ws)
+	}
+
+	fn renames(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+		pairs.iter().map(|&(a, b)| (a.into(), b.into())).collect()
+	}
+
+	#[test]
+	fn takes_a_free_number_in_the_gap() {
+		assert_eq!(plan(&[("1", "A"), ("4", "A")], "1"), (2, vec![]));
+	}
+
+	#[test]
+	fn skips_numbers_used_on_other_outputs() {
+		assert_eq!(
+			plan(&[("1", "A"), ("2", "B"), ("4", "A")], "1"),
+			(3, vec![])
+		);
+	}
+
+	#[test]
+	fn appends_after_the_last_workspace_on_the_output() {
+		assert_eq!(plan(&[("1", "A"), ("2", "B")], "1"), (3, vec![]));
+	}
+
+	#[test]
+	fn shifts_the_following_block_up_by_one() {
+		assert_eq!(
+			plan(&[("1", "A"), ("2:web", "A"), ("3", "B"), ("5", "A")], "1"),
+			(2, renames(&[("3", "4"), ("2:web", "3:web")]))
+		);
+	}
+
+	#[test]
+	fn shifts_only_up_to_the_first_free_number() {
+		assert_eq!(
+			plan(&[("1", "A"), ("2", "A"), ("4", "A")], "1"),
+			(2, renames(&[("2", "3")]))
+		);
+	}
+
+	#[test]
+	fn falls_back_after_all_numbers_for_an_unnumbered_workspace() {
+		assert_eq!(
+			plan(&[("1", "A"), ("mail", "A"), ("3", "B")], "mail"),
+			(4, vec![])
+		);
+	}
+}
+
 fn find_focused(node: &reply::Node) -> Option<&reply::Node> {
 	if node.focused {
 		return Some(node);
