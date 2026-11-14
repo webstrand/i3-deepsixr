@@ -13,8 +13,9 @@ use i3_ipc::{reply, I3Stream};
 use std::io;
 
 /// Prefix of the mark that records a stash on its container. The rest of the
-/// mark is a JSON array of the stash name and the name of the workspace it was
-/// stashed from. Keeping this in i3's tree rather than in deepsixr lets stashes
+/// mark is a JSON array of the stash name and the label of the workspace it
+/// was stashed from; workspace numbers are not kept, since unstashing picks a
+/// new one. Keeping this in i3's tree rather than in deepsixr lets stashes
 /// outlive a restart of deepsixr (or an in-place restart of i3). The leading
 /// underscore keeps i3 from drawing the mark in title bars.
 const STASH_MARK: &str = "_deepsixr-stash:";
@@ -23,19 +24,10 @@ const STASH_MARK: &str = "_deepsixr-stash:";
 pub struct Stash {
 	pub con_id: usize,
 	mark: String,
+	/// A label, never empty.
 	name: String,
-	workspace: String,
-}
-
-impl Stash {
-	/// What rofi shows for the stash: the label of its name, or the whole name
-	/// if it is only a number, as stashes made before labels were could be.
-	fn shown(&self) -> &str {
-		match label(&self.name) {
-			"" => &self.name,
-			label => label,
-		}
-	}
+	/// The label of the workspace it was stashed from, which may be empty.
+	from: String,
 }
 
 pub fn stashes(tree: &reply::Node) -> Vec<Stash> {
@@ -51,11 +43,11 @@ fn collect_stashes(node: &reply::Node, stashes: &mut Vec<Stash>) {
 				continue;
 			};
 			match serde_json::from_str::<(String, String)>(json) {
-				Ok((name, workspace)) => stashes.push(Stash {
+				Ok((name, from)) => stashes.push(Stash {
 					con_id: node.id,
 					mark: mark.clone(),
 					name,
-					workspace,
+					from,
 				}),
 				Err(e) => eprintln!("Unreadable stash mark {:?}: {}", mark, e),
 			}
@@ -83,13 +75,13 @@ pub enum StashError {
 /// One step of the stash tab. Without a selection, it offers the label of the
 /// focused workspace's name, if it has one. A selection, offered or typed,
 /// stashes the focused workspace under its label unless that is empty or a
-/// stash is already shown under it.
+/// stash already has it.
 pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 	let mut i3 = I3Stream::conn_sub(&[])?;
 	let stashes = stashes(&i3.get_tree()?);
 	let message = match selection.map(label) {
 		Some("") => Some("a stash needs a name, not only a number".to_string()),
-		Some(name) if stashes.iter().any(|s| s.shown() == name) => {
+		Some(name) if stashes.iter().any(|s| s.name == name) => {
 			Some(format!("a stash is already named {}", escape_markup(name)))
 		}
 		Some(name) => return stash(&mut i3, name),
@@ -112,10 +104,9 @@ pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 const RETV_CUSTOM_1: u32 = 10;
 
 /// One step of the unstash tab. Without a selection, it lists the stashes.
-/// Selecting one unstashes it under the label of its name, or of the
-/// workspace it was stashed from if the name has none. Selecting one with
-/// kb-custom-1 instead asks for the label, offering both; anything may also
-/// be typed. See `unstash` for where the workspace goes. rofi's ROFI_DATA
+/// Selecting one unstashes it under its name. Selecting one with kb-custom-1
+/// instead asks for the label, offering the name and the label of the
+/// workspace it was stashed from; anything may also be typed. See `unstash` for where the workspace goes. rofi's ROFI_DATA
 /// tells the steps apart: rofi keeps it for the tab, so the listing sets it
 /// too, rather than leaving a stash name from an abandoned step.
 pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
@@ -125,34 +116,21 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 		.ok()
 		.and_then(|r| r.parse::<u32>().ok());
 	let stashes = stashes(&i3.get_tree()?);
-	// Rows carry the full stash name as their info. Typed text has none, and
-	// is looked up by what the rows show.
-	let info = std::env::var("ROFI_INFO").ok();
-	let selected = |name: &str| match &info {
-		Some(info) => stashes.iter().find(|s| s.name == *info),
-		None => stashes.iter().find(|s| s.shown() == name),
-	};
+	let selected = |name: &str| stashes.iter().find(|s| s.name == name);
 	match (selection, data.strip_prefix("as:")) {
 		(Some(workspace_name), Some(stash_name)) => unstash(&mut i3, stash_name, workspace_name)?,
 		(Some(name), None)
 			if let Some(stash) = selected(name)
 				&& retv != Some(RETV_CUSTOM_1) =>
 		{
-			let chosen = match label(&stash.name) {
-				"" => &stash.workspace,
-				_ => &stash.name,
-			};
-			unstash(&mut i3, &stash.name, chosen)?
+			unstash(&mut i3, &stash.name, &stash.name)?
 		}
 		(Some(name), None) if let Some(stash) = selected(name) => {
 			println!("\0prompt\x1funstash as");
 			println!("\0data\x1fas:{}", stash.name);
-			let (from, name) = (label(&stash.workspace), label(&stash.name));
-			if !from.is_empty() {
-				println!("{from}");
-			}
-			if !name.is_empty() && name != from {
-				println!("{name}");
+			println!("{}", stash.name);
+			if !stash.from.is_empty() && stash.from != stash.name {
+				println!("{}", stash.from);
 			}
 		}
 		(selection, _) => {
@@ -163,7 +141,7 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 				println!("\0message\x1fno stash is named {}", escape_markup(name));
 			}
 			for stash in &stashes {
-				println!("{}\0info\x1f{}", stash.shown(), stash.name);
+				println!("{}", stash.name);
 			}
 		}
 	}
@@ -199,7 +177,7 @@ fn stash(i3: &mut I3Stream, stash_name: &str) -> Result<(), StashError> {
 
 	let mark = format!(
 		"{STASH_MARK}{}",
-		serde_json::to_string(&(stash_name, &workspace.name)).expect("strings serialize")
+		serde_json::to_string(&(stash_name, label(&workspace.name))).expect("strings serialize")
 	);
 	i3.run_command(format!(
 		"[con_id={con_id}] mark --add {}; [con_id={con_id}] move scratchpad",
