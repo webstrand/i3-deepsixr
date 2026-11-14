@@ -90,18 +90,36 @@ pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 	Ok(())
 }
 
+/// rofi's ROFI_RETV for kb-custom-1 (Alt+1 by default), which the listing
+/// enables with use-hot-keys.
+const RETV_CUSTOM_1: u32 = 10;
+
 /// One step of the unstash tab. Without a selection, it lists the stashes.
-/// Selecting one asks for the label to unstash it under, offering the labels
-/// of the workspace it was stashed from and of the stash's name; anything may
-/// also be typed. See `unstash` for where the workspace goes. rofi's
-/// ROFI_DATA tells the steps apart: rofi keeps it for the tab, so the listing
-/// sets it too, rather than leaving a stash name from an abandoned step.
+/// Selecting one unstashes it under the label of its name, or of the
+/// workspace it was stashed from if the name has none. Selecting one with
+/// kb-custom-1 instead asks for the label, offering both; anything may also
+/// be typed. See `unstash` for where the workspace goes. rofi's ROFI_DATA
+/// tells the steps apart: rofi keeps it for the tab, so the listing sets it
+/// too, rather than leaving a stash name from an abandoned step.
 pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 	let mut i3 = I3Stream::conn_sub(&[])?;
 	let data = std::env::var("ROFI_DATA").unwrap_or_default();
+	let retv = std::env::var("ROFI_RETV")
+		.ok()
+		.and_then(|r| r.parse::<u32>().ok());
 	let stashes = stashes(&i3.get_tree()?);
 	match (selection, data.strip_prefix("as:")) {
 		(Some(workspace_name), Some(stash_name)) => unstash(&mut i3, stash_name, workspace_name)?,
+		(Some(name), None)
+			if let Some(stash) = stashes.iter().find(|s| s.name == name)
+				&& retv != Some(RETV_CUSTOM_1) =>
+		{
+			let chosen = match label(&stash.name) {
+				"" => &stash.workspace,
+				_ => &stash.name,
+			};
+			unstash(&mut i3, &stash.name, chosen)?
+		}
 		(Some(name), None) if let Some(stash) = stashes.iter().find(|s| s.name == name) => {
 			println!("\0prompt\x1funstash as");
 			println!("\0data\x1fas:{}", stash.name);
@@ -116,6 +134,7 @@ pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
 		(selection, _) => {
 			println!("\0prompt\x1funstash");
 			println!("\0data\x1flist");
+			println!("\0use-hot-keys\x1ftrue");
 			if let Some(name) = selection {
 				println!("\0message\x1fno stash is named {}", escape_markup(name));
 			}
