@@ -29,22 +29,31 @@ fn open_overview() {
 fn main() -> () {
 	let args = std::env::args().collect::<Vec<_>>();
 	let rofi_mode = match args.get(1).map(String::as_str) {
-		Some("stash") => Some(stash::rofi_stash as fn(_) -> _),
-		Some("unstash") => Some(stash::rofi_unstash as fn(_) -> _),
+		Some(name @ "stash") => Some((name, stash::rofi_stash as fn(_) -> _)),
+		Some(name @ "unstash") => Some((name, stash::rofi_unstash as fn(_) -> _)),
 		_ => None,
 	};
-	if let Some(mode) = rofi_mode {
+	if let Some((name, mode)) = rofi_mode {
 		if let Err(e) = mode(args.get(2).map(String::as_str)) {
-			eprintln!("Failed to {}: {}", args[1], e);
+			eprintln!("Failed to {}: {}", name, e);
 			std::process::exit(1);
 		}
 		return;
 	}
 
-	let mut i3 = connect(&[event::Subscribe::Binding, event::Subscribe::Shutdown])
-		.expect("Failed to connect event listener to i3/sway ipc");
+	let mut i3 = match connect(&[event::Subscribe::Binding, event::Subscribe::Shutdown]) {
+		Ok(i3) => i3,
+		Err(e) => fail(&format!(
+			"Failed to connect event listener to i3/sway ipc: {e}"
+		)),
+	};
 
-	let mut i3c = connect(&[]).expect("Failed to connect command dispatcher to i3/sway ipc");
+	let mut i3c = match connect(&[]) {
+		Ok(i3c) => i3c,
+		Err(e) => fail(&format!(
+			"Failed to connect command dispatcher to i3/sway ipc: {e}"
+		)),
+	};
 
 	println!("running!");
 	loop {
@@ -95,14 +104,15 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to clear selection: {}", e)),
 				"nop select-group" => select::group(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to group selection: {}", e)),
-				c if c.starts_with("nop select-container ") => {
-					match select::Kind::parse(&c["nop select-container ".len()..]) {
-						Some(kind) => select::container(&mut i3c, kind)
-							.unwrap_or_else(|e| eprintln!("Failed to make container: {}", e)),
-						None => eprintln!("Unknown container kind: {}", c),
+				c => {
+					if let Some(kind) = c.strip_prefix("nop select-container ") {
+						match select::Kind::parse(kind) {
+							Some(kind) => select::container(&mut i3c, kind)
+								.unwrap_or_else(|e| eprintln!("Failed to make container: {}", e)),
+							None => eprintln!("Unknown container kind: {}", c),
+						}
 					}
 				}
-				_ => (),
 			}
 		}
 	}
@@ -122,6 +132,12 @@ struct ShutdownEvent {
 /// doesn't for a moment while restarting.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Report a failure that leaves nothing to carry on with, and exit.
+fn fail(message: &str) -> ! {
+	eprintln!("{}", message);
+	std::process::exit(1);
+}
+
 fn connect(events: &[event::Subscribe]) -> io::Result<I3Stream> {
 	let deadline = Instant::now() + CONNECT_TIMEOUT;
 	loop {
@@ -139,9 +155,11 @@ fn connect(events: &[event::Subscribe]) -> io::Result<I3Stream> {
 /// i3's tree, so nothing is lost.
 fn restart(args: &[String], reason: &str) -> ! {
 	eprintln!("Restarting: {}", reason);
-	let error = Command::new(&args[0]).args(&args[1..]).exec();
-	eprintln!("Failed to restart: {}", error);
-	std::process::exit(1);
+	let Some((program, rest)) = args.split_first() else {
+		fail("Failed to restart: no program name in argv");
+	};
+	let error = Command::new(program).args(rest).exec();
+	fail(&format!("Failed to restart: {}", error));
 }
 
 #[derive(serde::Deserialize)]
@@ -530,8 +548,9 @@ fn find_focused(node: &reply::Node) -> Option<&reply::Node> {
 /// derives a workspace's number. Returns None for unnumbered workspaces.
 fn split_number(name: &str) -> Option<(u32, &str)> {
 	let digits = name.bytes().take_while(u8::is_ascii_digit).count();
-	let num = name[..digits].parse::<u32>().ok()?;
-	(num <= i32::MAX as u32).then_some((num, &name[digits..]))
+	let (digits, rest) = name.split_at_checked(digits)?;
+	let num = digits.parse::<u32>().ok()?;
+	(num <= i32::MAX as u32).then_some((num, rest))
 }
 
 /// Quote a string for use as an argument in an i3 command.
