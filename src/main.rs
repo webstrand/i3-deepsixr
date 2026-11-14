@@ -28,9 +28,14 @@ fn open_overview() {
 
 fn main() -> () {
 	let args = std::env::args().collect::<Vec<_>>();
-	if args.get(1).map(String::as_str) == Some("stash") {
-		if let Err(e) = stash::rofi(args.get(2).map(String::as_str)) {
-			eprintln!("Failed to stash or unstash: {}", e);
+	let rofi_mode = match args.get(1).map(String::as_str) {
+		Some("stash") => Some(stash::rofi_stash as fn(_) -> _),
+		Some("unstash") => Some(stash::rofi_unstash as fn(_) -> _),
+		_ => None,
+	};
+	if let Some(mode) = rofi_mode {
+		if let Err(e) = mode(args.get(2).map(String::as_str)) {
+			eprintln!("Failed to {}: {}", args[1], e);
 			std::process::exit(1);
 		}
 		return;

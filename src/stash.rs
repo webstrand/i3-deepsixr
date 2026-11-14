@@ -1,10 +1,9 @@
 //! Stashing whole workspaces into the scratchpad, driven from rofi.
 //!
-//! `deepsixr stash` is a rofi script mode (see rofi-script(5)). Called without
-//! a selection it lists the focused workspace and the stashes. Selecting a
-//! stash asks for the workspace to unstash it as; selecting anything else
-//! stashes the focused workspace under that name. All state lives in i3's
-//! tree, so the mode runs as its own process, independent of the daemon.
+//! `deepsixr stash` and `deepsixr unstash` are rofi script modes (see
+//! rofi-script(5)), meant to be shown as two tabs of one rofi. All state lives
+//! in i3's tree, so the modes run as their own processes, independent of the
+//! daemon.
 
 use crate::{find_in_tree, quote, workspace_switch, Direction, WorkspaceSwitchError};
 use i3_ipc::{reply, I3Stream};
@@ -67,38 +66,63 @@ pub enum StashError {
 	NoSuchStash(String),
 }
 
-/// Run one step of the rofi script mode. `selection` is the entry rofi passes
-/// as the first argument, if any; rofi's ROFI_DATA carries the stash name from
-/// the first step into the second.
-pub fn rofi(selection: Option<&str>) -> Result<(), StashError> {
+/// One step of the stash tab. Without a selection, it offers the focused
+/// workspace's name; a selection, offered or typed, stashes the focused
+/// workspace under that name unless a stash already has it.
+pub fn rofi_stash(selection: Option<&str>) -> Result<(), StashError> {
 	let mut i3 = I3Stream::conn_sub(&[])?;
-	let data = std::env::var("ROFI_DATA").ok().filter(|d| !d.is_empty());
-	match (selection, data) {
-		(None, _) => {
+	let stashes = stashes(&i3.get_tree()?);
+	let taken = selection.filter(|name| stashes.iter().any(|s| s.name == *name));
+	match (selection, taken) {
+		(Some(name), None) => stash(&mut i3, name)?,
+		(_, taken) => {
 			let focused = focused_workspace(&mut i3)?;
-			println!("\0prompt\x1fstash or unstash");
+			println!("\0prompt\x1fstash as");
+			if let Some(name) = taken {
+				println!("\0message\x1fa stash is already named {}", escape_markup(name));
+			}
 			println!("{}", focused.name);
-			for stash in stashes(&i3.get_tree()?) {
+		}
+	}
+	Ok(())
+}
+
+/// One step of the unstash tab. Without a selection, it lists the stashes.
+/// Selecting one asks for the workspace to unstash it as, offering the one it
+/// was stashed from and the stash's name; anything may also be typed. rofi's
+/// ROFI_DATA tells the steps apart: rofi keeps it for the tab, so the listing
+/// sets it too, rather than leaving a stash name from an abandoned step.
+pub fn rofi_unstash(selection: Option<&str>) -> Result<(), StashError> {
+	let mut i3 = I3Stream::conn_sub(&[])?;
+	let data = std::env::var("ROFI_DATA").unwrap_or_default();
+	let stashes = stashes(&i3.get_tree()?);
+	match (selection, data.strip_prefix("as:")) {
+		(Some(workspace_name), Some(stash_name)) => unstash(&mut i3, stash_name, workspace_name)?,
+		(Some(name), None) if let Some(stash) = stashes.iter().find(|s| s.name == name) => {
+			println!("\0prompt\x1funstash as");
+			println!("\0data\x1fas:{}", stash.name);
+			println!("{}", stash.workspace);
+			if stash.name != stash.workspace {
 				println!("{}", stash.name);
 			}
 		}
-		(Some(workspace_name), Some(stash_name)) => {
-			unstash(&mut i3, &stash_name, workspace_name)?;
-		}
-		(Some(name), None) => {
-			let tree = i3.get_tree()?;
-			match stashes(&tree).into_iter().find(|s| s.name == name) {
-				Some(stash) => {
-					println!("\0prompt\x1funstash as");
-					println!("\0data\x1f{}", stash.name);
-					println!("{}", stash.workspace);
-					println!("{}", stash.name);
-				}
-				None => stash(&mut i3, name)?,
+		(selection, _) => {
+			println!("\0prompt\x1funstash");
+			println!("\0data\x1flist");
+			if let Some(name) = selection {
+				println!("\0message\x1fno stash is named {}", escape_markup(name));
+			}
+			for stash in &stashes {
+				println!("{}", stash.name);
 			}
 		}
 	}
 	Ok(())
+}
+
+/// rofi renders the message as Pango markup.
+fn escape_markup(s: &str) -> String {
+	s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn focused_workspace(i3: &mut I3Stream) -> Result<reply::Workspace, StashError> {
