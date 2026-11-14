@@ -14,8 +14,9 @@ After starting the application, it runs in the background and monitors i3 for `n
 bindsym Mod1+Control+Right nop workspace-switcher-right
 bindsym Mod1+Control+Left  nop workspace-switcher-left
 
-# Open the workspace un/stasher
-bindsym $mod+plus exec --no-startup-id "rofi -show stash -modi 'stash:$HOME/deepsixr/target/debug/deepsixr stash,unstash:$HOME/deepsixr/target/debug/deepsixr unstash'"
+# Open the workspace un/stasher. deepsixr must be on PATH here, since the
+# single quotes that keep i3 from splitting at the comma stop $HOME expanding.
+bindsym $mod+plus exec --no-startup-id "rofi -show stash -modi 'stash:deepsixr stash,unstash:deepsixr unstash'"
 
 # Replaces "scratchpad show", which would also bring up stashed workspaces
 bindsym $mod+minus nop scratchpad-show
