@@ -41,18 +41,12 @@ fn main() -> () {
 		return;
 	}
 
-	let mut i3 = match connect(&[event::Subscribe::Binding, event::Subscribe::Shutdown]) {
-		Ok(i3) => i3,
-		Err(e) => fail(&format!(
-			"Failed to connect event listener to i3/sway ipc: {e}"
-		)),
-	};
-
-	let mut i3c = match connect(&[]) {
-		Ok(i3c) => i3c,
-		Err(e) => fail(&format!(
-			"Failed to connect command dispatcher to i3/sway ipc: {e}"
-		)),
+	let (mut i3, mut i3c) = match connect_daemon() {
+		Ok(streams) => streams,
+		Err(e) => {
+			eprintln!("{}", e);
+			std::process::exit(1);
+		}
 	};
 
 	println!("running!");
@@ -132,10 +126,22 @@ struct ShutdownEvent {
 /// doesn't for a moment while restarting.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Report a failure that leaves nothing to carry on with, and exit.
-fn fail(message: &str) -> ! {
-	eprintln!("{}", message);
-	std::process::exit(1);
+#[derive(thiserror::Error, Debug)]
+enum StartupError {
+	#[error("Failed to connect event listener to i3/sway ipc: {0}")]
+	ConnectListener(#[source] io::Error),
+
+	#[error("Failed to connect command dispatcher to i3/sway ipc: {0}")]
+	ConnectDispatcher(#[source] io::Error),
+}
+
+/// The daemon's two connections to i3: one subscribed to events, and one to
+/// send commands on.
+fn connect_daemon() -> Result<(I3Stream, I3Stream), StartupError> {
+	let events = connect(&[event::Subscribe::Binding, event::Subscribe::Shutdown])
+		.map_err(StartupError::ConnectListener)?;
+	let commands = connect(&[]).map_err(StartupError::ConnectDispatcher)?;
+	Ok((events, commands))
 }
 
 fn connect(events: &[event::Subscribe]) -> io::Result<I3Stream> {
@@ -155,11 +161,21 @@ fn connect(events: &[event::Subscribe]) -> io::Result<I3Stream> {
 /// i3's tree, so nothing is lost.
 fn restart(args: &[String], reason: &str) -> ! {
 	eprintln!("Restarting: {}", reason);
-	let Some((program, rest)) = args.split_first() else {
-		fail("Failed to restart: no program name in argv");
+	let error = match args.split_first() {
+		Some((program, rest)) => RestartError::Exec(Command::new(program).args(rest).exec()),
+		None => RestartError::NoProgram,
 	};
-	let error = Command::new(program).args(rest).exec();
-	fail(&format!("Failed to restart: {}", error));
+	eprintln!("Failed to restart: {}", error);
+	std::process::exit(1);
+}
+
+#[derive(thiserror::Error, Debug)]
+enum RestartError {
+	#[error("{0}")]
+	Exec(#[source] io::Error),
+
+	#[error("no program name in argv")]
+	NoProgram,
 }
 
 #[derive(serde::Deserialize)]
