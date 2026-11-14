@@ -27,6 +27,14 @@ use x11rb::rust_connection::RustConnection;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+#[derive(thiserror::Error, Debug)]
+enum OverviewError {
+	#[error("the X server has no screen {0}")]
+	NoScreen(usize),
+	#[error("the X server reports keycodes from {min} to {max}")]
+	KeycodeRange { min: u8, max: u8 },
+}
+
 /// Padding between a box's border and its children.
 const PAD: i32 = 8;
 /// Height of the label band at the top of each box.
@@ -107,7 +115,11 @@ pub fn run() -> Result<()> {
 	}
 
 	let (conn, screen_num) = RustConnection::connect(None)?;
-	let screen = &conn.setup().roots[screen_num];
+	let screen = conn
+		.setup()
+		.roots
+		.get(screen_num)
+		.ok_or(OverviewError::NoScreen(screen_num))?;
 	let root = screen.root;
 	let root_depth = screen.root_depth;
 	let root_visual = screen.root_visual;
@@ -168,7 +180,9 @@ pub fn run() -> Result<()> {
 
 	// Take the keyboard so Escape/q/a reach us. i3 may still hold it while
 	// the trigger keys are down, so retry for a moment.
-	let first = overlays[0].0;
+	let Some(&(first, ..)) = overlays.first() else {
+		return Ok(());
+	};
 	for _ in 0..50 {
 		let status = conn
 			.grab_keyboard(false, first, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
@@ -249,7 +263,8 @@ fn layout_inner(
 	// a container that is its workspace's only child.
 	let redundant = node.node_type == NodeType::Con
 		&& !is_window
-		&& ((node.nodes.len() == 1 && !node.nodes[0].nodes.is_empty()) || only_child_of_workspace);
+		&& (matches!(node.nodes.as_slice(), [only] if !only.nodes.is_empty())
+			|| only_child_of_workspace);
 
 	let label = match node.node_type {
 		NodeType::Workspace => format!(
@@ -491,13 +506,17 @@ fn format_for_visual(formats: &render::QueryPictFormatsReply, visual: Visualid) 
 fn keycodes_for(conn: &RustConnection, keysyms: &[u32]) -> Result<Vec<u8>> {
 	let setup = conn.setup();
 	let (min, max) = (setup.min_keycode, setup.max_keycode);
-	let mapping = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+	let count = max
+		.checked_sub(min)
+		.and_then(|d| d.checked_add(1))
+		.ok_or(OverviewError::KeycodeRange { min, max })?;
+	let mapping = conn.get_keyboard_mapping(min, count)?.reply()?;
 	let per = mapping.keysyms_per_keycode.max(1) as usize;
 	Ok(mapping
 		.keysyms
 		.chunks(per)
-		.enumerate()
-		.filter(|(_, syms)| syms.first().is_some_and(|s| keysyms.contains(s)))
-		.map(|(i, _)| min + i as u8)
+		.zip(min..=max)
+		.filter(|(syms, _)| syms.first().is_some_and(|s| keysyms.contains(s)))
+		.map(|(_, keycode)| keycode)
 		.collect())
 }
