@@ -1,0 +1,154 @@
+//! Stashing whole workspaces into the scratchpad, driven from rofi.
+//!
+//! `deepsixr stash` is a rofi script mode (see rofi-script(5)). Called without
+//! a selection it lists the focused workspace and the stashes. Selecting a
+//! stash asks for the workspace to unstash it as; selecting anything else
+//! stashes the focused workspace under that name. All state lives in i3's
+//! tree, so the mode runs as its own process, independent of the daemon.
+
+use crate::{find_in_tree, quote, workspace_switch, Direction, WorkspaceSwitchError};
+use i3_ipc::{reply, I3Stream};
+use std::io;
+
+/// Prefix of the mark that records a stash on its container. The rest of the
+/// mark is a JSON array of the stash name and the name of the workspace it was
+/// stashed from. Keeping this in i3's tree rather than in deepsixr lets stashes
+/// outlive a restart of deepsixr (or an in-place restart of i3). The leading
+/// underscore keeps i3 from drawing the mark in title bars.
+const STASH_MARK: &str = "_deepsixr-stash:";
+
+/// A stashed workspace, as recorded by its mark.
+pub struct Stash {
+	pub con_id: usize,
+	mark: String,
+	name: String,
+	workspace: String,
+}
+
+pub fn stashes(tree: &reply::Node) -> Vec<Stash> {
+	let mut stashes = Vec::new();
+	collect_stashes(tree, &mut stashes);
+	stashes
+}
+
+fn collect_stashes(node: &reply::Node, stashes: &mut Vec<Stash>) {
+	if let Some(reply::Marks(marks)) = &node.marks {
+		for mark in marks {
+			let Some(json) = mark.strip_prefix(STASH_MARK) else {
+				continue;
+			};
+			match serde_json::from_str::<(String, String)>(json) {
+				Ok((name, workspace)) => stashes.push(Stash {
+					con_id: node.id,
+					mark: mark.clone(),
+					name,
+					workspace,
+				}),
+				Err(e) => eprintln!("Unreadable stash mark {:?}: {}", mark, e),
+			}
+		}
+	}
+	for child in node.nodes.iter().chain(&node.floating_nodes) {
+		collect_stashes(child, stashes);
+	}
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum StashError {
+	#[error("Failed to command i3: {0}")]
+	I3Error(#[from] io::Error),
+	#[error("no focused workspace was found")]
+	NoFocusedWorkspace,
+	#[error("focused workspace was not found in tree")]
+	FocusedWorkspaceNotInTree,
+	#[error("focused workspace did not have a Con child")]
+	WorkspaceMissingCon,
+	#[error("no stash is named {0:?}")]
+	NoSuchStash(String),
+}
+
+/// Run one step of the rofi script mode. `selection` is the entry rofi passes
+/// as the first argument, if any; rofi's ROFI_DATA carries the stash name from
+/// the first step into the second.
+pub fn rofi(selection: Option<&str>) -> Result<(), StashError> {
+	let mut i3 = I3Stream::conn_sub(&[])?;
+	let data = std::env::var("ROFI_DATA").ok().filter(|d| !d.is_empty());
+	match (selection, data) {
+		(None, _) => {
+			let focused = focused_workspace(&mut i3)?;
+			println!("\0prompt\x1fstash or unstash");
+			println!("{}", focused.name);
+			for stash in stashes(&i3.get_tree()?) {
+				println!("{}", stash.name);
+			}
+		}
+		(Some(workspace_name), Some(stash_name)) => {
+			unstash(&mut i3, &stash_name, workspace_name)?;
+		}
+		(Some(name), None) => {
+			let tree = i3.get_tree()?;
+			match stashes(&tree).into_iter().find(|s| s.name == name) {
+				Some(stash) => {
+					println!("\0prompt\x1funstash as");
+					println!("\0data\x1f{}", stash.name);
+					println!("{}", stash.workspace);
+					println!("{}", stash.name);
+				}
+				None => stash(&mut i3, name)?,
+			}
+		}
+	}
+	Ok(())
+}
+
+fn focused_workspace(i3: &mut I3Stream) -> Result<reply::Workspace, StashError> {
+	i3.get_workspaces()?
+		.into_iter()
+		.find(|w| w.focused)
+		.ok_or(StashError::NoFocusedWorkspace)
+}
+
+/// Move the focused workspace's tiled contents, layout included, into the
+/// scratchpad as one container. `split toggle` on a workspace with several
+/// children makes i3 wrap them all in a new container; with one child, that
+/// child is moved as is.
+fn stash(i3: &mut I3Stream, stash_name: &str) -> Result<(), StashError> {
+	let workspace = focused_workspace(i3)?;
+	i3.run_command(format!("[con_id={}] split toggle", workspace.id))?;
+	let root = i3.get_tree()?;
+
+	let &reply::Node { id: con_id, .. } = find_in_tree(&root, workspace.id)
+		.ok_or(StashError::FocusedWorkspaceNotInTree)?
+		.nodes
+		.get(0)
+		.ok_or(StashError::WorkspaceMissingCon)?;
+
+	let mark = format!(
+		"{STASH_MARK}{}",
+		serde_json::to_string(&(stash_name, &workspace.name)).expect("strings serialize")
+	);
+	i3.run_command(format!(
+		"[con_id={con_id}] mark --add {}; [con_id={con_id}] move scratchpad",
+		quote(&mark)
+	))?;
+
+	if let Err(WorkspaceSwitchError::NotFound) = workspace_switch(i3, Direction::Left) {
+		let _ = workspace_switch(i3, Direction::Right);
+	}
+	Ok(())
+}
+
+fn unstash(i3: &mut I3Stream, stash_name: &str, workspace_name: &str) -> Result<(), StashError> {
+	let stash = stashes(&i3.get_tree()?)
+		.into_iter()
+		.find(|s| s.name == stash_name)
+		.ok_or_else(|| StashError::NoSuchStash(stash_name.to_string()))?;
+	let con_id = stash.con_id;
+	i3.run_command(format!(
+		"[con_id={con_id}] move to workspace {}; [con_id={con_id}] floating disable; unmark {}",
+		quote(workspace_name),
+		quote(&stash.mark),
+	))?;
+	i3.run_command(format!("workspace {}", quote(workspace_name)))?;
+	Ok(())
+}

@@ -2,7 +2,7 @@
 A service for `i3` that watches for `nop` keybindings with special command-words to trigger behavior. Supports left+right navigation of infinite workspaces per-output, as well as stashing and unstashing whole workspaces into the scratchpad.
 
 #### Dependencies
-The workspace stasher uses `dmenu` to provide prompts to the user.
+The workspace stasher is a `rofi` script mode, run as `deepsixr stash`. It talks to i3 directly, so it works whether or not the service is running.
   
 #### Usage
 After starting the application, it runs in the background and monitors i3 for `nop` commands. Here's how to set up your i3 configuration to use the app:
@@ -15,7 +15,7 @@ bindsym Mod1+Control+Right nop workspace-switcher-right
 bindsym Mod1+Control+Left  nop workspace-switcher-left
 
 # Open the workspace un/stasher
-bindsym $mod+plus nop workspace-stash-unstash
+bindsym $mod+plus exec --no-startup-id rofi -show stash -modi "stash:$HOME/deepsixr/target/debug/deepsixr stash"
 
 # Replaces "scratchpad show", which would also bring up stashed workspaces
 bindsym $mod+minus nop scratchpad-show

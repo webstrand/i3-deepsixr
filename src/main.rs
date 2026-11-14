@@ -1,20 +1,13 @@
 #![feature(error_generic_member_access)]
 use i3_ipc::{event, reply, I3Stream, I3IPC};
-use nix::sys::memfd::memfd_create;
-use nix::sys::memfd::MemFdCreateFlag;
 use std::backtrace::Backtrace;
 use std::cmp;
-use std::error::Error;
-use std::fs::File;
 use std::io;
-use std::io::Seek;
-use std::io::SeekFrom;
-use std::io::Write;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod overview;
 mod select;
+mod stash;
 
 /// Open the layout overview on its own thread, unless it's already open.
 fn open_overview() {
@@ -31,6 +24,15 @@ fn open_overview() {
 }
 
 fn main() -> () {
+	let args = std::env::args().collect::<Vec<_>>();
+	if args.get(1).map(String::as_str) == Some("stash") {
+		if let Err(e) = stash::rofi(args.get(2).map(String::as_str)) {
+			eprintln!("Failed to stash or unstash: {}", e);
+			std::process::exit(1);
+		}
+		return;
+	}
+
 	let mut i3 = I3Stream::conn_sub(&[event::Subscribe::Binding])
 		.expect("Failed to connect event listener to i3/sway ipc");
 
@@ -54,8 +56,6 @@ fn main() -> () {
 		};
 		for command in nops(&event.binding.command) {
 			match command {
-				"nop workspace-stash-unstash" => stash_workspace(&mut i3c)
-					.unwrap_or_else(|e| eprintln!("Failed to stash workspace: {}", e)),
 				"nop workspace-switcher-right" => workspace_switch(&mut i3c, Direction::Right)
 					.unwrap_or_else(|e| eprintln!("Failed to switch workspace: {}", e)),
 				"nop workspace-switcher-left" => workspace_switch(&mut i3c, Direction::Left)
@@ -116,23 +116,6 @@ fn nops(command: &str) -> Vec<&str> {
 		.collect()
 }
 
-#[derive(thiserror::Error, Debug)]
-enum StashWorkspaceError {
-	#[error("Failed to command i3: {0}")]
-	I3Error(#[source] io::Error),
-
-	#[error("Failed to prompt with dmenu: {0}")]
-	DmenuError(#[source] DmenuError<io::Error>),
-
-	#[error("focused workspace was not found in tree")]
-	FocusedWorkspaceNotInTree,
-	#[error("focused workspace did not have a Con child")]
-	WorkspaceMissingCon,
-	#[error("dmenu did not produce a name")]
-	Aborted
-}
-
-
 enum MyErrorReal {
     Foo(Backtrace),
     Bar(Backtrace),
@@ -150,119 +133,6 @@ impl From<MyError> for MyErrorReal {
             MyError::Bar => MyErrorReal::Bar(Backtrace::capture()),
         }
     }
-}
-/// Prefix of the mark that records a stash on its container. The rest of the
-/// mark is a JSON array of the stash name and the name of the workspace it was
-/// stashed from. Keeping this in i3's tree rather than in deepsixr lets stashes
-/// outlive a restart of deepsixr (or an in-place restart of i3). The leading
-/// underscore keeps i3 from drawing the mark in title bars.
-const STASH_MARK: &str = "_deepsixr-stash:";
-
-/// A stashed workspace, as recorded by its mark.
-struct Stash {
-	con_id: usize,
-	mark: String,
-	name: String,
-	workspace: String,
-}
-
-fn stashes(tree: &reply::Node) -> Vec<Stash> {
-	let mut stashes = Vec::new();
-	collect_stashes(tree, &mut stashes);
-	stashes
-}
-
-fn collect_stashes(node: &reply::Node, stashes: &mut Vec<Stash>) {
-	if let Some(reply::Marks(marks)) = &node.marks {
-		for mark in marks {
-			let Some(json) = mark.strip_prefix(STASH_MARK) else {
-				continue;
-			};
-			match serde_json::from_str::<(String, String)>(json) {
-				Ok((name, workspace)) => stashes.push(Stash {
-					con_id: node.id,
-					mark: mark.clone(),
-					name,
-					workspace,
-				}),
-				Err(e) => eprintln!("Unreadable stash mark {:?}: {}", mark, e),
-			}
-		}
-	}
-	for child in node.nodes.iter().chain(&node.floating_nodes) {
-		collect_stashes(child, stashes);
-	}
-}
-
-fn stash_workspace(i3: &mut I3Stream) -> Result<(), StashWorkspaceError> {
-	let workspaces = i3.get_workspaces().map_err(StashWorkspaceError::I3Error)?;
-	let workspace = workspaces
-		.iter()
-		.find(|w| w.focused)
-		.expect("No focused workspace was found");
-	let stashes = stashes(&i3.get_tree().map_err(StashWorkspaceError::I3Error)?);
-
-	let stash_name = dmenu("stash or unstash:", |f| {
-		f.write(workspace.name.as_bytes())?;
-		f.write(b"\n")?;
-		for stash in &stashes {
-			f.write(stash.name.as_bytes())?;
-			f.write(b"\n")?;
-		}
-		Ok(())
-	})
-	.map_err(StashWorkspaceError::DmenuError)
-	.and_then(|x| x.ok_or(StashWorkspaceError::Aborted))?;
-
-	if let Some(stash) = stashes.iter().find(|s| s.name == stash_name) {
-		let workspace_name = dmenu("unstash as:", |f| {
-			f.write(stash.workspace.as_bytes())?;
-			f.write(b"\n")?;
-			f.write(stash.name.as_bytes())?;
-			f.write(b"\n")?;
-			Ok(())
-		})
-		.map_err(StashWorkspaceError::DmenuError)
-		.and_then(|x| x.ok_or(StashWorkspaceError::Aborted))?;
-
-		let con_id = stash.con_id;
-		i3.run_command(format!(
-			"[con_id={con_id}] move to workspace {}; [con_id={con_id}] floating disable; unmark {}",
-			quote(&workspace_name),
-			quote(&stash.mark),
-		))
-		.map_err(StashWorkspaceError::I3Error)?;
-
-		i3.run_command(format!("workspace {}", quote(&workspace_name)))
-			.map_err(StashWorkspaceError::I3Error)?;
-	} else {
-
-
-		i3.run_command(format!("[con_id={}] split toggle", workspace.id))
-			.map_err(StashWorkspaceError::I3Error)?;
-		let root = i3.get_tree().map_err(StashWorkspaceError::I3Error)?;
-
-		let &reply::Node { id: con_id, .. } = find_in_tree(&root, workspace.id)
-			.ok_or(StashWorkspaceError::FocusedWorkspaceNotInTree)?
-			.nodes
-			.get(0)
-			.ok_or(StashWorkspaceError::WorkspaceMissingCon)?;
-
-		let mark = format!(
-			"{STASH_MARK}{}",
-			serde_json::to_string(&(&stash_name, &workspace.name)).expect("strings serialize")
-		);
-		i3.run_command(format!(
-			"[con_id={con_id}] mark --add {}; [con_id={con_id}] move scratchpad",
-			quote(&mark)
-		))
-		.map_err(StashWorkspaceError::I3Error)?;
-
-      if let Err(WorkspaceSwitchError::NotFound) = workspace_switch(i3, Direction::Left) {
-         let _ = workspace_switch(i3, Direction::Right);
-      }
-	}
-	Ok(())
 }
 
 /// i3's `scratchpad show` without criteria, except that stashed workspaces are
@@ -287,7 +157,7 @@ fn scratchpad_show(i3: &mut I3Stream) -> io::Result<()> {
 		return Ok(());
 	}
 
-	let stashed = stashes(&tree).iter().map(|s| s.con_id).collect::<Vec<_>>();
+	let stashed = stash::stashes(&tree).iter().map(|s| s.con_id).collect::<Vec<_>>();
 	let next = workspaces
 		.iter()
 		.find(|ws| ws.name.as_deref() == Some("__i3_scratch"))
@@ -307,56 +177,6 @@ fn all_workspaces(node: &reply::Node) -> Vec<&reply::Node> {
 		return vec![node];
 	}
 	node.nodes.iter().flat_map(all_workspaces).collect()
-}
-
-#[derive(thiserror::Error, Debug)]
-enum DmenuError<E: Error> {
-	#[error("Failed to write to memfd using provided writer: {0}")]
-	WriterError(#[source] E),
-	#[error("Failed to flush writes to memfd: {0}")]
-	FlushError(#[source] io::Error),
-	#[error("Failed to seek memfd: {0}")]
-	SeekError(#[source] io::Error),
-	#[error("Failed to open memfd: {0}")]
-	FailedToOpenMemfd(#[source] nix::errno::Errno),
-	#[error("Failed to capture output of dmenu: {0}")]
-	CommandError(#[source] io::Error),
-}
-
-fn dmenu<F, E, R>(prompt: &str, writer: F) -> Result<Option<String>, DmenuError<E>>
-where
-	E: Error,
-	F: FnOnce(&mut dyn Write) -> Result<R, E>,
-{
-	let mut mem = File::from(
-		memfd_create(c"dmenu-stdin", MemFdCreateFlag::empty())
-			.map_err(DmenuError::FailedToOpenMemfd)?,
-	);
-
-	writer(&mut mem).map_err(DmenuError::WriterError)?;
-	mem.flush().map_err(DmenuError::FlushError)?;
-	mem.seek(SeekFrom::Start(0))
-		.map_err(DmenuError::SeekError)?;
-
-	let o = Command::new("dmenu")
-		.stdin(mem)
-		.args(["-b", "-i", "-p", prompt])
-		.output()
-		.map_err(DmenuError::CommandError)?;
-
-	if o.status.success() {
-		let raw_response = String::from_utf8_lossy(&o.stdout);
-		let response = raw_response.trim();
-		if response.is_empty() {
-			Ok(None)
-		}
-		else {
-			Ok(Some(response.to_string()))
-		}
-	}
-	else {
-		Ok(None)
-	}
 }
 
 fn find_in_tree(node: &reply::Node, id: usize) -> Option<&reply::Node> {
