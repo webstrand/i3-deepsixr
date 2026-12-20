@@ -45,6 +45,8 @@ pub enum TickError {
 	},
 	#[error(transparent)]
 	Stash(#[from] StashError),
+	#[error("Failed to command i3: {0}")]
+	I3(#[from] std::io::Error),
 }
 
 /// Run the command in a tick's payload, if it is meant for deepsixr.
@@ -68,6 +70,10 @@ pub fn handle(i3: &mut I3Stream, payload: &str) -> Result<(), TickError> {
 		"workspace-unstash" => match args {
 			[name, workspace] => Ok(stash::unstash(i3, name, workspace)?),
 			_ => Err(arity("workspace-unstash", "2", args)),
+		},
+		"workspace-renumber" => match args {
+			[] => Ok(crate::workspace_renumber(i3)?),
+			_ => Err(arity("workspace-renumber", "0", args)),
 		},
 		_ => Err(TickError::UnknownCommand(command.clone())),
 	}

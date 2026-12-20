@@ -85,6 +85,8 @@ fn main() -> () {
 					.unwrap_or_else(|e| eprintln!("Failed to move workspace: {}", e)),
 				"nop window-pop-right" => window_pop_right(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to pop window: {}", e)),
+				"nop workspace-renumber" => workspace_renumber(&mut i3c)
+					.unwrap_or_else(|e| eprintln!("Failed to renumber workspaces: {}", e)),
 				"nop scratchpad-show" => scratchpad_show(&mut i3c)
 					.unwrap_or_else(|e| eprintln!("Failed to show scratchpad: {}", e)),
 				"nop layout-overview" => open_overview(),
@@ -467,9 +469,119 @@ fn plan_right_of_focused(workspaces: &[Ws]) -> (i32, Vec<(String, String)>) {
 	(target, renames)
 }
 
+/// Number the numbered workspaces 1, 2, 3, … in their current order, keeping
+/// any label after the number, e.g. "3", "7:web" and "214" become "1", "2:web"
+/// and "3". Unnumbered workspaces are left alone.
+pub fn workspace_renumber(i3: &mut I3Stream) -> io::Result<()> {
+	let workspaces = i3.get_workspaces()?;
+	let renames = plan_renumber(
+		&workspaces
+			.iter()
+			.map(|w| Ws {
+				num: w.num,
+				name: &w.name,
+				output: &w.output,
+				focused: w.focused,
+			})
+			.collect::<Vec<_>>(),
+	);
+	let commands = renames
+		.iter()
+		.map(|(from, to)| format!("rename workspace {} to {}", quote(from), quote(to)))
+		.collect::<Vec<_>>();
+	if !commands.is_empty() {
+		i3.run_command(commands.join("; "))?;
+	}
+	Ok(())
+}
+
+/// The renames, in order, that number the numbered workspaces 1, 2, 3, … by
+/// their current numbers. Every workspace whose name changes goes through a
+/// temporary name first, since its new name may still be taken by another
+/// workspace, e.g. "2" by a "2:web" that becomes "3:web".
+fn plan_renumber(workspaces: &[Ws]) -> Vec<(String, String)> {
+	let mut numbered = workspaces
+		.iter()
+		.filter(|w| w.num >= 0)
+		.filter_map(|w| Some((w, split_number(w.name)?.1)))
+		.collect::<Vec<_>>();
+	// Stable, so workspaces sharing a number keep i3's order.
+	numbered.sort_by_key(|(w, _)| w.num);
+	let changes = numbered
+		.iter()
+		.enumerate()
+		.map(|(i, (w, label))| (w.name.to_string(), format!("{}{label}", i + 1)))
+		.filter(|(from, to)| from != to)
+		.collect::<Vec<_>>();
+
+	let temporary = |i: usize| format!("deepsixr-renumber-{i}");
+	let to_temporary = changes
+		.iter()
+		.enumerate()
+		.map(|(i, (from, _))| (from.clone(), temporary(i)));
+	let from_temporary = changes
+		.iter()
+		.enumerate()
+		.map(|(i, (_, to))| (temporary(i), to.clone()));
+	to_temporary.chain(from_temporary).collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Workspaces from names, all on one output.
+	fn renumber(names: &[&str]) -> Vec<(String, String)> {
+		let ws = names
+			.iter()
+			.map(|&name| Ws {
+				num: split_number(name).map_or(-1, |(n, _)| n as i32),
+				name,
+				output: "A",
+				focused: false,
+			})
+			.collect::<Vec<_>>();
+		plan_renumber(&ws)
+	}
+
+	#[test]
+	fn renumbers_gaps_away_keeping_labels() {
+		assert_eq!(
+			renumber(&["1", "7:web", "214"]),
+			renames(&[
+				("7:web", "deepsixr-renumber-0"),
+				("214", "deepsixr-renumber-1"),
+				("deepsixr-renumber-0", "2:web"),
+				("deepsixr-renumber-1", "3"),
+			])
+		);
+	}
+
+	#[test]
+	fn leaves_consecutive_numbers_and_unnumbered_workspaces_alone() {
+		assert_eq!(renumber(&["1", "2:web", "mail", "3"]), vec![]);
+	}
+
+	#[test]
+	fn orders_by_number_not_by_list_position() {
+		assert_eq!(
+			renumber(&["5", "3"]),
+			renames(&[
+				("3", "deepsixr-renumber-0"),
+				("5", "deepsixr-renumber-1"),
+				("deepsixr-renumber-0", "1"),
+				("deepsixr-renumber-1", "2"),
+			])
+		);
+	}
+
+	#[test]
+	fn separates_workspaces_sharing_a_number() {
+		assert_eq!(
+			renumber(&["2", "2:web"]),
+			renames(&[("2", "deepsixr-renumber-0"), ("deepsixr-renumber-0", "1")])
+		);
+	}
 
 	/// Workspaces from (name, output), the first named `focused` having focus.
 	fn plan(workspaces: &[(&str, &str)], focused: &str) -> (i32, Vec<(String, String)>) {
