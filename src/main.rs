@@ -367,12 +367,10 @@ fn workspace_move(i3: &mut I3Stream, direction: Direction) -> io::Result<()> {
 	Ok(())
 }
 
-/// Move the focused window to a new workspace just right of the focused one on
-/// the same output, and follow it there. The new workspace gets the smallest
-/// unused number between the focused workspace and its right neighbor. If
-/// there is no free number in that gap (or the focused workspace has no
-/// number), it gets the next number after all existing ones instead, which
-/// puts it after the other numbered workspaces on this output.
+/// Move the focused window to a new workspace directly right of the focused
+/// one on the same output, and follow it there. The number comes from
+/// `number_right_of_focused`, which renumbers the following workspaces when
+/// there is no free number between the focused one and its right neighbor.
 fn window_pop_right(i3: &mut I3Stream) -> io::Result<()> {
 	let tree = i3.get_tree()?;
 	match find_focused(&tree) {
@@ -381,29 +379,7 @@ fn window_pop_right(i3: &mut I3Stream) -> io::Result<()> {
 		_ => return Ok(()),
 	}
 
-	let workspaces = i3.get_workspaces()?;
-	let Some(focused) = workspaces.iter().find(|w| w.focused) else {
-		return Ok(());
-	};
-	let used = workspaces
-		.iter()
-		.filter(|w| w.num >= 0)
-		.map(|w| w.num)
-		.collect::<Vec<_>>();
-	let max = used.iter().copied().max().unwrap_or(0);
-
-	let in_gap = (focused.num >= 0)
-		.then(|| {
-			let upper = workspaces
-				.iter()
-				.filter(|w| w.output == focused.output && w.num > focused.num)
-				.map(|w| w.num)
-				.min()
-				.unwrap_or(i32::MAX);
-			(focused.num + 1..upper).find(|n| !used.contains(n))
-		})
-		.flatten();
-	let target = in_gap.unwrap_or(max + 1);
+	let target = number_right_of_focused(i3)?;
 
 	// A new workspace is created on the focused output.
 	i3.run_command(format!(
